@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN R -e "install.packages(c('shiny', 'bslib', 'DT', 'dplyr', 'tidyr', 'readxl', 'haven', 'ggplot2', 'igraph', 'RColorBrewer', 'patchwork'), repos='https://cloud.r-project.org/')"
+RUN R -e "install.packages(c('shiny', 'bslib', 'DT', 'dplyr', 'tidyr', 'readxl', 'haven', 'ggplot2', 'igraph', 'RColorBrewer', 'patchwork', 'scales'), repos='https://cloud.r-project.org/')"
 
 WORKDIR /srv/shiny-server/
 
@@ -17,4 +17,6 @@ COPY data/ /srv/shiny-server/data/
 
 EXPOSE 7860
 
-CMD ["R", "-e", "shiny::runApp('/srv/shiny-server/', host='0.0.0.0', port=7860)"]
+# Honour the PORT variable that most platforms (Render, Hugging Face, Cloud Run)
+# inject; fall back to 7860 for local use.
+CMD ["R", "-e", "shiny::runApp('/srv/shiny-server/', host='0.0.0.0', port=as.integer(Sys.getenv('PORT', 7860)))"]
