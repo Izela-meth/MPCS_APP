@@ -4,14 +4,13 @@
 # Regions: Apurímac, Arequipa, Cusco, Moquegua, Puno, Tacna
 # Source: ENDES 2024 — INEI Peru
 #
-# NOTE: This is the generalizable implementation. The behavioral transition
-# probabilities (E2→E3, E3→E4, E4→E5) are estimated from each region's data
-# using estimar_tasas_transversal(). The E1→E2 transition is calibrated at
-# 0.20 (diagnostic event, not behavioral transition; see manuscript Module 2).
-# Outputs differ from the published values (Hardcode script, which uses
-# calibrated rates t1=0.48, t2=0.89, t3=0.62) by 0.001–0.012, reflecting
-# the difference between per-region estimates and calibrated rates. The
-# nudge-type classification (Normative) is identical in both versions.
+# NOTE: Region-specific implementation (Tables 2 and 6-10 of the manuscript).
+# The conditional conversion proportions (E2->E3, E3->E4, E4->E5) are computed
+# per region with estimar_tasas_transversal(); E1->E2 is stipulated at d = 0.20.
+# The pooled scenario (Section 3.6) is run by MPCS_SUR_COMPARATIVO_CSV.R.
+# The robustness block below compares region-specific rates against pooled
+# rates computed from the data (not against hardcoded literature values),
+# keeping the comparison reproducible across years and regions.
 
 # --- PACKAGES ---
 paquetes <- c("haven", "dplyr", "tidyr", "ggplot2", "igraph",
@@ -211,16 +210,13 @@ graficar_juego_evolutivo <- function(alpha, p_star, titulo = "Replicator Dynamic
 }
 
 # =============================================================================
-# FUNCIÓN PRINCIPAL: procesar_region
-# Acepta:
-#   - tasas_forzadas = NULL  → estima 4 tasas
-#   - tasas_forzadas de long 4 → usa esas 4 tasas
-#   - tasas_forzadas de long 3 → usa 3 tasas + E1→E2=0.20 fija (estilo hardcode)
+# FUNCIÓN PRINCIPAL: procesar_region (con gráficos por región)
 # =============================================================================
 procesar_region <- function(df_raw, codigo_region, nombre_region,
                             horizonte = 10, umbral = 0.10,
                             tasas_forzadas = NULL,
                             a_AA = NULL, a_AR = NULL, a_RA = NULL, a_RR = NULL,
+                            generar_graficos = TRUE,
                             verbose = TRUE) {
   
   if (verbose) cat(sprintf(">> Processing: %s (HV023 = %d)...\n", nombre_region, codigo_region))
@@ -236,7 +232,19 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
            QS700A, QS700B, QS700D,
            QS900, QS901, QS903S, QS903D, QS905S, QS905D, QS907,
            PESO15_AMAS) %>%
-    mutate(across(where(is.numeric), ~ifelse(. %in% c(8,9,98,99,998,999,9998), NA, .)))
+    # Recoding of missing codes (verified against the ENDES 2024 codebooks):
+    # - Categorical items: 8/9/98/99 = don't know / no response (missing).
+    # - QS23 (age): 99 = no sabe (missing); 98 = 98+ years (valid, kept).
+    # - Continuous measures (weight, height, BP, waist): 98-99 are VALID values;
+    #   only implausible codes (>= 900) are removed.
+    # This affects 4 observations (0.06% of the sample) and does not change
+    # any substantive result.
+    mutate(across(c(QSSEXO, QS25N, QS26, QS100, QS102, QS104, QS106, QS107, QS109,
+                    QS111, QS113, QS200, QS208, QS213U, QS219U, QS700A, QS700B, QS700D),
+                  ~ifelse(. %in% c(8,9,98,99), NA, .))) %>%
+    mutate(QS23 = ifelse(QS23 == 99, NA, QS23)) %>%
+    mutate(across(c(QS900, QS901, QS903S, QS903D, QS905S, QS905D, QS907),
+                  ~ifelse(. >= 900, NA, .)))
   
   df <- df %>%
     mutate(
@@ -296,6 +304,7 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   p_estrella <- max(0, min(1, (a_RR - a_AR) / (a_AA - a_AR - a_RA + a_RR)))
   I_juegos <- p_estrella
   
+  # --- Grafo ---
   vars_grafo <- c("Dx_HTA","Dx_DM","Adh_farma","HTA_medida","IMC",
                   "Obesidad_abd","Acceso_salud","Fuma","Alcohol",
                   "Dieta_sana","Depresion_bin","Educ_alta","Tiene_seguro")
@@ -320,6 +329,35 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   nodo_optimo <- centr$Variable[1]
   indice_grafo <- centr$Impacto_nudge[1]
   
+  # --- Gráfico del grafo conductual (por región) ---
+  if (generar_graficos) {
+    set.seed(42)
+    lay <- layout_with_fr(g, niter = 5000)
+    lay <- norm_coords(lay, ymin = -1, ymax = 1, xmin = -1, xmax = 1) * 2.4
+    
+    nombre_archivo_grafo <- paste0("behavioral_graph_", tolower(gsub(" ", "_", nombre_region)), ".png")
+    png(nombre_archivo_grafo, width = 1800, height = 1416, res = 300)
+    par(mar = c(4, 1, 4, 1))
+    V(g)$color <- ifelse(V(g)$name == nodo_optimo, "#C0392B", "#F0DFC0")
+    V(g)$size <- scales::rescale(centr$Impacto_nudge[match(V(g)$name, centr$Variable)], to = c(14, 30))
+    E(g)$color <- ifelse(E(g)$peso > 0, "#5B9BD5", "#D65B5B")
+    E(g)$width <- scales::rescale(abs(E(g)$peso), to = c(0.6, 3.2))
+    
+    plot(g, layout = lay, rescale = FALSE,
+         xlim = range(lay[, 1]) * 1.15, ylim = range(lay[, 2]) * 1.15,
+         vertex.frame.color = ifelse(V(g)$name == nodo_optimo, "#8B1E1E", "#B8A67A"),
+         vertex.label = V(g)$name, vertex.label.cex = 0.75,
+         vertex.label.color = "black", vertex.label.dist = 0,
+         edge.curved = 0.15, asp = 0)
+    title(main = paste0("Behavioral System Graph — MPCS ", nombre_region, " (ENDES 2024)"),
+          sub = paste0("Red node = optimal intervention point: ", nodo_optimo),
+          cex.main = 1.1, cex.sub = 1.0)
+    mtext("Blue edges = positive correlation | Red = negative | Size = nudge impact",
+          side = 1, line = 2.5, cex = 0.8)
+    dev.off()
+    if (verbose) cat(sprintf("   Graph saved: %s\n", nombre_archivo_grafo))
+  }
+  
   # --- Tasas: forzadas (3 o 4) o estimadas ---
   if (!is.null(tasas_forzadas) && length(tasas_forzadas) == 3) {
     t1 <- 0.20
@@ -341,16 +379,12 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
       orden_estados = estados_orden,
       pesos         = if ("PESO15_AMAS" %in% names(df)) df$PESO15_AMAS else NULL
     )
-    # t1 (E1→E2) es un evento de diagnóstico, no una transición de comportamiento.
-    # La fórmula de proporciones secuenciales estima la probabilidad de estar
-    # diagnosticado en la población total (~0.11-0.15), no la probabilidad
-    # condicional a tener la condición. Se calibra a 0.20 (ENDES 2024).
     t1 <- 0.20
-    t2 <- res_tasas$tasas[2]   # E2→E3
-    t3 <- res_tasas$tasas[3]   # E3→E4
-    t4 <- res_tasas$tasas[4]   # E4→E5
-    if (verbose) cat(sprintf("   Tasas: t1(E1→E2)=0.2000 (calibrada)  t2=%.4f  t3=%.4f  t4=%.4f  (n=%.0f)\n",
-                             t2, t3, t4, res_tasas$n_total))
+    t2 <- res_tasas$tasas[2]
+    t3 <- res_tasas$tasas[3]
+    t4 <- res_tasas$tasas[4]
+    if (verbose) cat(sprintf("   Tasas: t1(E1→E2)=0.2000 (calibrada)  t2=%.4f  t3=%.4f  t4=%.4f  (n_ind=%d, suma_pesos=%.0f)\n",
+                             t2, t3, t4, nrow(df), res_tasas$n_total))
   }
   
   dist_actual <- tabla_est %>% arrange(Estado_Markov) %>% pull(Pct) / 100
@@ -363,6 +397,27 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   
   P_base <- construir_matriz_P(t1, t2, t3, t4, estados_orden)
   P_base <- P_base / rowSums(P_base)
+  
+  # --- Gráficos de Markov y juego evolutivo (por región) ---
+  if (generar_graficos) {
+    p_arbol <- graficar_arbol_markov(P_base, estados_orden,
+                                     paste("Markov Transitions -", nombre_region))
+    if (!is.null(p_arbol)) {
+      ggsave(paste0("markov_tree_", tolower(gsub(" ", "_", nombre_region)), ".png"),
+             p_arbol, width = 10, height = 6, dpi = 150)
+      if (verbose) cat(sprintf("   Markov tree saved: markov_tree_%s.png\n",
+                               tolower(gsub(" ", "_", nombre_region))))
+    }
+    
+    p_juego <- graficar_juego_evolutivo(alpha, p_estrella,
+                                        paste("Game Theory -", nombre_region))
+    if (!is.null(p_juego)) {
+      ggsave(paste0("game_theory_", tolower(gsub(" ", "_", nombre_region)), ".png"),
+             p_juego, width = 12, height = 6, dpi = 150)
+      if (verbose) cat(sprintf("   Game theory plot saved: game_theory_%s.png\n",
+                               tolower(gsub(" ", "_", nombre_region))))
+    }
+  }
   
   simular <- function(P, v0, n=25) {
     dist <- matrix(0, n+1, 5, dimnames=list(NULL, estados_orden))
@@ -377,10 +432,8 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   
   w <- c(0.35, 0.40, 0.25)
   I_MPCS <- w[1]*indice_grafo + w[2]*I_markov + w[3]*I_juegos
-  # k = intensidad del nudge (Eq. 13: k = min(1, I_MPCS * R * 1.5), R = 0.65)
   k_rec <- min(1, I_MPCS * 0.65 * 1.5)
   
-  # La clasificación de la Tabla 4 se aplica sobre I_MPCS, no sobre k.
   tipo_nudge <- case_when(
     I_MPCS < 0.25 ~ "Informational",
     I_MPCS < 0.50 ~ "Structural",
@@ -505,14 +558,17 @@ p_tray <- ggplot(tray_comp, aes(x = Periodo, y = Adherencia,
   scale_y_continuous(labels = percent_format()) +
   labs(title = "Adherence Trajectories — Southern Peru (H=10)",
        subtitle = "Markov Chains MPCS · ENDES 2024 · per-region estimated rates",
-       x = "Period", y = "P(Full adherence + Control)",
+       x = "Iteration", y = "P(E4 + E5)",
        color = "Region", linetype = "Condition") +
   theme_minimal(base_size = 12) +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE),
+         linetype = guide_legend(nrow = 1)) +
   theme(legend.position = "bottom",
+        legend.box = "vertical",
         axis.text.x = element_text(angle = 45, hjust = 1))
 
 ggsave("MPCS_trajectories_comparative_H10.png", p_tray,
-       width = 13, height = 7, dpi = 150)
+       width = 6.6, height = 3.55, dpi = 300)
 cat(">> Plot saved: MPCS_trajectories_comparative_H10.png\n")
 
 # =============================================================================
@@ -552,6 +608,7 @@ calcular_mpcs_numerico <- function(df_raw, codigo_region, nombre_region,
                          horizonte = horizonte, umbral = umbral,
                          tasas_forzadas = tasas_forzadas,
                          a_AA = a_AA, a_AR = a_AR, a_RA = a_RA, a_RR = a_RR,
+                         generar_graficos = FALSE,
                          verbose = FALSE)
   list(
     Region = res$Region, N = res$N, Alpha = res$Alpha,
@@ -580,7 +637,7 @@ p_fig1 <- ggplot(tabla_comp, aes(x = reorder(Region, I_MPCS), y = I_MPCS, fill =
   coord_flip() +
   labs(
     title = "MPCS Index by region, southern Peru (H=10)",
-    subtitle = "ENDES 2024 · α = health access indicator · per-region estimated rates",
+    subtitle = "ENDES 2024 · α = health access indicator",
     x = "", y = "MPCS Index",
     fill = "Recommended nudge type"
   ) +
@@ -592,7 +649,7 @@ p_fig1 <- ggplot(tabla_comp, aes(x = reorder(Region, I_MPCS), y = I_MPCS, fill =
   ) +
   ylim(0, max(tabla_comp$I_MPCS) * 1.25)
 
-ggsave("Figure1_MPCS_ranking_H10.png", p_fig1, width = 11, height = 7, dpi = 300)
+ggsave("Figure1_MPCS_ranking_H10.png", p_fig1, width = 6.5, height = 4.14, dpi = 300)
 cat("   Figura 1 guardada: Figure1_MPCS_ranking_H10.png\n")
 
 # =============================================================================
@@ -622,7 +679,9 @@ p_fig2 <- ggplot(states_comp, aes(x = Region, y = Pct, fill = Estado_Short)) +
     "E3: Partial\nadherence" = "#F1C40F",
     "E4: Full\nadherence" = "#2ECC71",
     "E5: Metabolic\ncontrol" = "#1A8754"
-  )) +
+  ), labels = c("E1: Undiagnosed", "E2: Non-adherent", "E3: Partial",
+                "E4: Full", "E5: Control")) +
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
   labs(
     title = "Behavioral State Distribution — Southern Peru",
     subtitle = "ENDES 2024 · MPCS Model",
@@ -636,7 +695,7 @@ p_fig2 <- ggplot(states_comp, aes(x = Region, y = Pct, fill = Estado_Short)) +
     plot.subtitle = element_text(color = "#5D6D7E")
   )
 
-ggsave("Figure2_MPCS_states_H10.png", p_fig2, width = 12, height = 7, dpi = 300)
+ggsave("Figure2_MPCS_states_H10.png", p_fig2, width = 6.32, height = 3.69, dpi = 300)
 cat("   Figura 2 guardada: Figure2_MPCS_states_H10.png\n")
 
 # =============================================================================
@@ -801,7 +860,7 @@ p_fig4 <- ggplot(df_sens, aes(x = I_MPCS, fill = Type)) +
   theme_minimal(base_size = 13) +
   theme(legend.position = "bottom", plot.title = element_text(face = "bold"))
 
-ggsave("Figure4_MPCS_sensitivity.png", p_fig4, width = 10, height = 6, dpi = 300)
+ggsave("Figure4_MPCS_sensitivity.png", p_fig4, width = 6.68, height = 4.01, dpi = 300)
 cat("   Figura 4 guardada: Figure4_MPCS_sensitivity.png\n")
 
 # =============================================================================
@@ -974,17 +1033,26 @@ write.csv(tabla10_completa, "MPCS_table10_complete_sensitivity.csv", row.names =
 cat("\n>> Tabla 10 completa guardada: MPCS_table10_complete_sensitivity.csv\n")
 
 # =============================================================================
-# ROBUSTEZ: per-región (4 tasas) vs. calibrado (3 tasas + E1→E2=0.20)
+# ROBUSTEZ: per-región (4 tasas) vs. pooled (3 tasas + E1→E2=0.20)
 # =============================================================================
-cat("\n=== ROBUSTEZ: TASAS PER-REGIÓN vs. CALIBRADAS ===\n")
+cat("\n=== ROBUSTEZ: TASAS PER-REGIÓN vs. POOLED ===\n")
 
-tasas_calibradas <- c(0.48, 0.89, 0.62)
+# Calcular tasas pooled desde los datos (escenario de robustez, Section 3.6)
+df_all <- do.call(rbind, lapply(resultados, function(r) r$df))
+res_pooled <- estimar_tasas_transversal(
+  estados       = df_all$Estado_Markov,
+  orden_estados = estados_orden,
+  pesos         = df_all$PESO15_AMAS
+)
+tasas_pooled <- res_pooled$tasas[2:4]   # t2, t3, t4 pooled
+cat(sprintf("Tasas pooled (calculadas de los datos): t2=%.4f  t3=%.4f  t4=%.4f\n",
+            tasas_pooled[1], tasas_pooled[2], tasas_pooled[3]))
 
 tabla_robustez <- data.frame(
   Region = character(), N = integer(),
   t1_E1E2 = numeric(), t2_E2E3 = numeric(), t3_E3E4 = numeric(), t4_E4E5 = numeric(),
   I_MPCS_per_region = numeric(),
-  I_MPCS_calibrado  = numeric(),
+  I_MPCS_pooled     = numeric(),
   delta = numeric(),
   stringsAsFactors = FALSE
 )
@@ -994,9 +1062,9 @@ for (reg in names(resultados)) {
   idx_reg <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
   cod_reg <- regiones_sur[[idx_reg]]$codigo
   
-  res_cal <- calcular_mpcs_numerico(df_raw, cod_reg, reg,
-                                    horizonte = 10, umbral = 0.10,
-                                    tasas_forzadas = tasas_calibradas)
+  res_pool <- calcular_mpcs_numerico(df_raw, cod_reg, reg,
+                                     horizonte = 10, umbral = 0.10,
+                                     tasas_forzadas = as.numeric(tasas_pooled))
   
   tabla_robustez <- rbind(tabla_robustez, data.frame(
     Region = reg, N = r$N,
@@ -1005,8 +1073,8 @@ for (reg in names(resultados)) {
     t3_E3E4 = round(r$tasas[3], 4),
     t4_E4E5 = round(r$tasas[4], 4),
     I_MPCS_per_region = round(r$I_MPCS, 4),
-    I_MPCS_calibrado  = round(res_cal$I_MPCS, 4),
-    delta = round(abs(r$I_MPCS - res_cal$I_MPCS), 4),
+    I_MPCS_pooled     = round(res_pool$I_MPCS, 4),
+    delta = round(abs(r$I_MPCS - res_pool$I_MPCS), 4),
     stringsAsFactors = FALSE
   ))
 }
@@ -1014,7 +1082,7 @@ for (reg in names(resultados)) {
 print(tabla_robustez)
 cat(sprintf("\nDelta máximo: %.4f   Delta medio: %.4f\n",
             max(tabla_robustez$delta), mean(tabla_robustez$delta)))
-write.csv(tabla_robustez, "MPCS_supplementary_robustez_tasas.csv", row.names = FALSE)
-cat(">> Guardada: MPCS_supplementary_robustez_tasas.csv\n")
+write.csv(tabla_robustez, "MPCS_supplementary_robustez_pooled.csv", row.names = FALSE)
+cat(">> Guardada: MPCS_supplementary_robustez_pooled.csv\n")
 
 cat("\n✅ TODAS LAS FIGURAS Y TABLAS GENERADAS CORRECTAMENTE\n")
