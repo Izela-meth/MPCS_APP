@@ -102,29 +102,26 @@ ui <- page_navbar(
                       min = 0.05, max = 0.30, value = 0.10, step = 0.01,
                       post = tags$span("  (|r| > value)")),
           
-          # PARCHE 1: Por defecto ahora es calibrado
           hr(),
           h4("Markov Transition Rates"),
           radioButtons("markov_rates_mode", "Method to define transition probabilities:",
-             choices = c(
-               "Estimate from data (Conversion Ratio)" = "estimate",
-               "Use calibrated values (Manuscript)" = "calibrated",
-               "Enter manually (4 rates)" = "manual"
-             ),
-             selected = "calibrated"), 
+                       choices = c(
+                         "Estimate from data (Conversion Ratio)" = "estimate",
+                         "Use calibrated values (Manuscript)" = "calibrated",
+                         "Enter manually (4 rates)" = "manual"
+                       ),
+                       selected = "estimate"), 
           
-          # PARCHE 2: Advertencia honesta sobre el modo de estimación
+          # Advertencia matizada para modo estimate
           conditionalPanel(
             condition = "input.markov_rates_mode == 'estimate'",
-            div(class = "alert alert-warning", style = "font-size: 0.85em;",
-                icon("exclamation-triangle"),
-                HTML("<b>Warning:</b> Monte Carlo simulations show that the conversion ratio rule 
-                     introduces a massive error (approx. -0.22) in populations dominated by 
-                     undiagnosed individuals (like ENDES 2024). Use calibrated mode for reliable results.")
+            div(class = "alert alert-info", style = "font-size: 0.85em;",
+                icon("info-circle"),
+                HTML("<b>Estimation mode:</b> Uses the conversion ratio rule (r_j = proportion at or above stage j that is above stage j). This is valid when the states represent a cumulative progression (e.g., education levels). For health data with a large undiagnosed population (like ENDES), the conversion rule underestimates E1→E2; in that case, use calibrated mode with t1 = 0.20.")
             )
           ),
           
-          # PARCHE 3: Aclaración de que las tasas calibradas son supuestos
+          # Aclaración de que las tasas calibradas son supuestos
           conditionalPanel(
             condition = "input.markov_rates_mode == 'calibrated'",
             div(class = "alert alert-info", style = "font-size: 0.85em;",
@@ -174,8 +171,8 @@ ui <- page_navbar(
           fluidRow(
             column(6, radioButtons("alpha_mode", "Method for alpha:", choices = c("Select variables" = "vars", "Enter manual value" = "manual", "Automatic" = "auto"), selected = "auto")),
             column(6,
-              conditionalPanel(condition = "input.alpha_mode == 'vars'", uiOutput("alpha_vars_ui")),
-              conditionalPanel(condition = "input.alpha_mode == 'manual'", numericInput("alpha_manual", "Alpha value (0-1):", value = 0.60, min = 0, max = 1, step = 0.01))
+                   conditionalPanel(condition = "input.alpha_mode == 'vars'", uiOutput("alpha_vars_ui")),
+                   conditionalPanel(condition = "input.alpha_mode == 'manual'", numericInput("alpha_manual", "Alpha value (0-1):", value = 0.60, min = 0, max = 1, step = 0.01))
             )
           )
         )
@@ -308,7 +305,7 @@ server <- function(input, output, session) {
   })
   output$bootstrap_plot <- renderPlot({ req(rv$bootstrap_resultado); NULL })
   
-  # PARCHE 4: El fallback de modo manual ahora es a Calibrado, no a Estimado
+  # Llamada a calcular_markov con parámetros de generalizabilidad
   observeEvent(input$run_mpcs, {
     req(rv$data)
     if (is.null(input$graph_vars) || length(input$graph_vars) < 5) { output$validation_msg <- renderUI({ tags$div(class = "alert alert-danger", "Select at least 5 variables.") }); return() }
@@ -341,16 +338,21 @@ server <- function(input, output, session) {
             if (length(tasas_num) == 4) {
               tasas_avance <- tasas_num
             } else {
-              showNotification("Manual entry requires 4 rates. Using CALIBRATED values.", type = "warning")
-              tasas_avance <- c(0.48, 0.89, 0.62) # Fallback Seguro
+              showNotification("Manual entry requires 4 rates. Using ESTIMATED values.", type = "warning")
+              tasas_avance <- NULL
             }
           } else {
-            showNotification("Manual entry empty. Using CALIBRATED values.", type = "warning")
-            tasas_avance <- c(0.48, 0.89, 0.62) # Fallback Seguro
+            showNotification("Manual entry empty. Using ESTIMATED values.", type = "warning")
+            tasas_avance <- NULL
           }
         }
         
-        markov_res <- calcular_markov(sub[[input$markov_var]], orden_estados, tasas_avance)
+        markov_res <- calcular_markov(
+          sub[[input$markov_var]], orden_estados, tasas_avance,
+          calibrar_t1 = (input$markov_rates_mode == "calibrated"),
+          t1_valor = 0.20,
+          usar_caso_salud = (input$markov_rates_mode == "calibrated")
+        )
         games_res <- calcular_juegos(markov_res$mat, input$R_factor, alpha = alpha_grupo)
         index_res <- calcular_indice(graph_res$score, markov_res$score, games_res$score, input$w1, input$w2, input$w3, input$R_factor)
         
