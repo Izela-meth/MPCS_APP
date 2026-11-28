@@ -1,17 +1,19 @@
 # ============================================================================
-# mpcs_functions.R — Funciones modulares del MPCS (v3 - Generalizada)
+# mpcs_functions.R — Funciones modulares del MPCS (v4 - Generalizable)
 # ============================================================================
 
 # ============================================================================
 # 1. calcular_grafo
 # ============================================================================
 #' @export
-calcular_grafo <- function(datos, variables, umbral = 0.10) {
+calcular_grafo <- function(datos, variables, umbral = 0.10, filtrar_na = TRUE) {
   if (missing(datos) || missing(variables)) {
     return(list(graph = NULL, centralidad = NULL, optimal_node = NA, score = 0.5))
   }
   df <- datos[, variables, drop = FALSE]
-  df <- df[, colSums(is.na(df)) < nrow(df) * 0.5, drop = FALSE]
+  if (filtrar_na) {
+    df <- df[, colSums(is.na(df)) < nrow(df) * 0.5, drop = FALSE]
+  }
   
   if (ncol(df) < 3) return(list(graph = NULL, centralidad = NULL, optimal_node = NA, score = 0.5))
   
@@ -62,50 +64,49 @@ estimar_tasas_transversal <- function(estados, orden_estados = NULL, pesos = NUL
   for (j in 1:(m - 1)) {
     denom <- sum(n[j:m])
     num   <- sum(n[(j + 1):m])
-    tasas[j] <- if (denom > 0) num / denom else 0 # Candado para evitar NA
+    tasas[j] <- if (denom > 0) num / denom else 0
   }
   names(tasas) <- paste0("t", 1:(m - 1))
   list(tasas = tasas, conteos = n, orden = orden_estados, n_total = sum(n))
 }
 
 # ============================================================================
-# 3. construir_matriz_P — GENERALIZADA para m estados
+# 3. construir_matriz_P — GENERALIZADA (caso salud opcional)
 # ============================================================================
 #' @export
-construir_matriz_P <- function(tasas, estados_orden) {
+construir_matriz_P <- function(tasas, estados_orden, retroceso = 0.05,
+                               persistencia_final = 0.85, usar_caso_salud = FALSE) {
   m <- length(estados_orden)
+  if (length(tasas) != (m - 1)) stop("Se requieren m-1 tasas para m estados")
+  
   P <- matrix(0, m, m, dimnames = list(estados_orden, estados_orden))
   
-  # Caso especial exacto: 5 estados, caso de estudio salud (t1=0.20, t2=0.48, t3=0.89, t4=0.62)
-  if (m == 5 && length(tasas) == 4 && all(abs(tasas - c(0.20, 0.48, 0.89, 0.62)) < 1e-4)) {
+  if (usar_caso_salud && m == 5) {
+    # Caso de estudio salud: reproduce el artículo (requiere tasas = c(0.20, 0.48, 0.89, 0.62))
     P[1, ] <- c(0.750, 0.200, 0.040, 0.010, 0.000)
     P[2, ] <- c(0.050, 0.450, 0.480, 0.020, 0.000)
     P[3, ] <- c(0.010, 0.090, 0.005, 0.890, 0.005)
     P[4, ] <- c(0.005, 0.010, 0.080, 0.285, 0.620)
     P[5, ] <- c(0.000, 0.010, 0.020, 0.100, 0.870)
   } else {
-    # Caso genérico para cualquier m (ej. educación con 4 estados)
+    # Caso genérico (cualquier dominio)
     for (i in 1:(m - 1)) {
       t <- tasas[i]
-      r <- if (i > 1) 0.05 else 0.00 # Retroceso por defecto
+      r <- if (i > 1) retroceso else 0.00
       resto <- 1 - t - r
-      
       if (resto < 0) {
         warning(sprintf("Inercia negativa en estado %d. Reescalando tasas automáticamente.", i))
         t <- 1 - r - 0.05
         resto <- 0.05
       }
-      
       P[i, i] <- resto
-      P[i, i+1] <- t
-      if (i > 1) P[i, i-1] <- r
-      
-      # Distribuir remanente si hay (para evitar errores de redondeo)
+      P[i, i + 1] <- t
+      if (i > 1) P[i, i - 1] <- r
       rem <- 1 - sum(P[i, ])
       if (rem > 1e-5) P[i, i] <- P[i, i] + rem
     }
-    P[m, m] <- 0.85
-    P[m, 1:(m-1)] <- (1 - 0.85) / (m - 1)
+    P[m, m] <- persistencia_final
+    P[m, 1:(m - 1)] <- (1 - persistencia_final) / (m - 1)
   }
   P / rowSums(P)
 }
@@ -114,8 +115,10 @@ construir_matriz_P <- function(tasas, estados_orden) {
 # 4. calcular_markov — GENERALIZADA
 # ============================================================================
 #' @export
-calcular_markov <- function(estados, orden_estados = NULL, tasas_avance = NULL, 
-                            pesos = NULL, horizonte = 10) {
+calcular_markov <- function(estados, orden_estados = NULL, tasas_avance = NULL,
+                            pesos = NULL, horizonte = 10,
+                            calibrar_t1 = FALSE, t1_valor = 0.20,
+                            usar_caso_salud = FALSE) {
   
   estados_clean <- estados[!is.na(estados) & estados != ""]
   if (length(estados_clean) < 30) {
@@ -145,18 +148,18 @@ calcular_markov <- function(estados, orden_estados = NULL, tasas_avance = NULL,
     if (length(tasas_avance) == (m - 1)) {
       t_vec <- tasas_avance
     } else if (m == 5 && length(tasas_avance) == 3) {
-      t_vec <- c(0.20, tasas_avance) # Calibrado: t1=0.20 + 3 tasas
+      t_vec <- c(t1_valor, tasas_avance) # t1 calibrado + 3 tasas
     } else {
       stop(sprintf("Se esperaban %d tasas para %d estados, o 3 para el caso calibrado de 5 estados.", m - 1, m))
     }
   } else {
-    # Modo Estimación (Ecuación X)
+    # Modo Estimación
     res_tasas <- estimar_tasas_transversal(estados_clean, orden_estados, pesos)
     t_vec <- res_tasas$tasas
-    if (m == 5) t_vec[1] <- 0.20 # Calibrar t1 (evento diagnóstico)
+    if (calibrar_t1 && m >= 2) t_vec[1] <- t1_valor  # Calibrar t1 si el usuario lo pide
   }
   
-  P <- construir_matriz_P(t_vec, orden_estados)
+  P <- construir_matriz_P(t_vec, orden_estados, usar_caso_salud = usar_caso_salud)
   
   simular <- function(P, v0, n = 30) {
     dist <- matrix(0, n + 1, m, dimnames = list(NULL, orden_estados))
@@ -168,14 +171,14 @@ calcular_markov <- function(estados, orden_estados = NULL, tasas_avance = NULL,
   sim_base <- simular(P, dist_actual)
   idx_h <- min(horizonte + 1, nrow(sim_base))
   
-  # CORRECCIÓN: Usar m-1 y m para evitar fallos si las etiquetas no son E4 y E5
-  score <- sim_base[idx_h, m - 1] + sim_base[idx_h, m] 
+  score <- sim_base[idx_h, m - 1] + sim_base[idx_h, m]
   score <- max(0, min(1, score))
   
   return(list(
     mat = P, dist_actual = dist_actual, sim_base = sim_base,
     T_base = horizonte, score = score, horizonte = horizonte,
-    tasas_usadas = t_vec
+    tasas_usadas = t_vec, calibrar_t1 = calibrar_t1,
+    usar_caso_salud = usar_caso_salud
   ))
 }
 
@@ -195,7 +198,7 @@ calcular_juegos <- function(P = NULL, R_factor = 0.65, alpha = NULL) {
 }
 
 # ============================================================================
-# 6. calcular_indice
+# 6. calcular_indice — CLASIFICACIÓN CON I_MPCS (no con k)
 # ============================================================================
 #' @export
 calcular_indice <- function(I_grafo, I_markov, I_juegos, w1 = 0.35, w2 = 0.40, w3 = 0.25, R_factor = 0.65) {
@@ -208,10 +211,14 @@ calcular_indice <- function(I_grafo, I_markov, I_juegos, w1 = 0.35, w2 = 0.40, w
   
   I_MPCS <- w1 * I_grafo + w2 * I_markov + w3 * I_juegos
   I_MPCS <- max(0, min(1, I_MPCS))
-  k <- min(1, I_MPCS * R_factor * 1.5)
+  k <- min(1, I_MPCS * R_factor * 1.5)   # intensidad (Eq. 13)
+  
+  # Clasificación sobre I_MPCS (Tabla 4), no sobre k
   tipo <- dplyr::case_when(
-    k < 0.25 ~ "Informational", k < 0.50 ~ "Structural",
-    k < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge"
+    I_MPCS < 0.25 ~ "Informational",
+    I_MPCS < 0.50 ~ "Structural",
+    I_MPCS < 0.75 ~ "Normative",
+    TRUE ~ "Systemic multi-nudge"
   )
   return(list(I_MPCS = I_MPCS, k = k, nudge_type = tipo))
 }
@@ -241,7 +248,6 @@ aplicar_nudge <- function(P, k) {
 generar_demo_data <- function(n = 1000, seed = 123) {
   set.seed(seed)
   
-  # Generar estructura latente para que el grafo tenga sentido
   Z1 <- rnorm(n)
   Z2 <- 0.8 * Z1 + rnorm(n, 0, 0.5)
   Z3 <- 0.7 * Z2 + rnorm(n, 0, 0.5)
@@ -333,14 +339,14 @@ graficar_arbol_markov <- function(P, estados = NULL, umbral_prob = 0.05, titulo 
   if (nrow(transiciones) == 0) return(ggplot2::ggplot() + ggplot2::theme_void())
   
   ggplot2::ggplot() +
-    ggplot2::geom_segment(data = transiciones, aes(x = from_x, xend = to_x, y = from_y, yend = to_y, color = tipo, linewidth = prob),
-                 arrow = arrow(length = unit(0.25, "cm"), type = "closed"), alpha = 0.8) +
+    ggplot2::geom_segment(data = transiciones, ggplot2::aes(x = from_x, xend = to_x, y = from_y, yend = to_y, color = tipo, linewidth = prob),
+                          arrow = arrow(length = unit(0.25, "cm"), type = "closed"), alpha = 0.8) +
     ggplot2::scale_linewidth_continuous(range = c(0.5, 2.5), guide = "none") +
     ggplot2::scale_color_manual(values = c("Advance" = "#2E86AB", "Regression" = "#E84855")) +
-    ggplot2::geom_label(data = transiciones, aes(x = (from_x + to_x) / 2, y = (from_y + to_y) / 2 + 0.12, label = paste0(prob, "%")),
-               size = 4.5, fontface = "bold", fill = "white", show.legend = FALSE) +
-    ggplot2::geom_point(data = nodos, aes(x = x, y = y), size = 22, color = "#2C3E50", fill = "#F8F9F9", shape = 21, stroke = 2) +
-    ggplot2::geom_text(data = nodos, aes(x = x, y = y, label = nombre), size = 4, fontface = "bold") +
+    ggplot2::geom_label(data = transiciones, ggplot2::aes(x = (from_x + to_x) / 2, y = (from_y + to_y) / 2 + 0.12, label = paste0(prob, "%")),
+                        size = 4.5, fontface = "bold", fill = "white", show.legend = FALSE) +
+    ggplot2::geom_point(data = nodos, ggplot2::aes(x = x, y = y), size = 22, color = "#2C3E50", fill = "#F8F9F9", shape = 21, stroke = 2) +
+    ggplot2::geom_text(data = nodos, ggplot2::aes(x = x, y = y, label = nombre), size = 4, fontface = "bold") +
     ggplot2::xlim(0.5, m + 0.5) + ggplot2::ylim(-0.6, 0.6) +
     ggplot2::labs(title = titulo, x = "", y = "", color = "") +
     ggplot2::theme_minimal(base_size = 13) + ggplot2::theme(axis.text = element_blank(), panel.grid = element_blank())
@@ -432,7 +438,7 @@ validar_datos <- function(datos, min_filas = 30, min_vars_num = 5) {
 }
 
 # ============================================================================
-# 15. analisis_sensibilidad
+# 15. analisis_sensibilidad — CLASIFICACIÓN CON I_MPCS_sim (no con k_sim)
 # ============================================================================
 #' @export
 analisis_sensibilidad <- function(I_Grafo, I_Markov, I_Juegos, n_sim = 10000, R = 0.65, escala = 1.5, seed = 123) {
@@ -446,11 +452,21 @@ analisis_sensibilidad <- function(I_Grafo, I_Markov, I_Juegos, n_sim = 10000, R 
   
   I_MPCS_sim <- apply(pesos_sim, 1, function(w) w[1]*I_Grafo + w[2]*I_Markov + w[3]*I_Juegos)
   k_sim <- pmin(1, I_MPCS_sim * R * escala)
-  tipo_sim <- dplyr::case_when(k_sim < 0.25 ~ "Informational", k_sim < 0.50 ~ "Structural", k_sim < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+  tipo_sim <- dplyr::case_when(
+    I_MPCS_sim < 0.25 ~ "Informational",
+    I_MPCS_sim < 0.50 ~ "Structural",
+    I_MPCS_sim < 0.75 ~ "Normative",
+    TRUE ~ "Systemic multi-nudge"
+  )
   
   I_MPCS_default <- 0.35*I_Grafo + 0.40*I_Markov + 0.25*I_Juegos
   k_default <- min(1, I_MPCS_default * R * escala)
-  tipo_default <- dplyr::case_when(k_default < 0.25 ~ "Informational", k_default < 0.50 ~ "Structural", k_default < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+  tipo_default <- dplyr::case_when(
+    I_MPCS_default < 0.25 ~ "Informational",
+    I_MPCS_default < 0.50 ~ "Structural",
+    I_MPCS_default < 0.75 ~ "Normative",
+    TRUE ~ "Systemic multi-nudge"
+  )
   
   freq_tipo <- table(tipo_sim)
   
