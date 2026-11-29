@@ -107,7 +107,7 @@ ui <- page_navbar(
           radioButtons("markov_rates_mode", "Method to define transition probabilities:",
                        choices = c(
                          "Estimate from data (Conversion Ratio)" = "estimate",
-                         "Use calibrated values (Manuscript)" = "calibrated",
+                         "Illustrative values (Tacna, unweighted)" = "calibrated",
                          "Enter manually (4 rates)" = "manual"
                        ),
                        selected = "estimate"), 
@@ -127,7 +127,7 @@ ui <- page_navbar(
             div(class = "alert alert-info", style = "font-size: 0.85em;",
                 icon("info-circle"),
                 HTML("<b>Calibrated mode:</b> Uses t1=0.20, t2=0.48, t3=0.89, t4=0.62. 
-                     These are design assumptions based on longitudinal literature. 
+                     These are design assumptions based on proportion unweighted Tacna 
                      You should report a sensitivity analysis.")
             )
           ),
