@@ -82,7 +82,7 @@ construir_matriz_P <- function(tasas, estados_orden, retroceso = 0.05,
   P <- matrix(0, m, m, dimnames = list(estados_orden, estados_orden))
   
   if (usar_caso_salud && m == 5) {
-    # Caso de estudio salud: reproduce el artículo (requiere tasas = c(0.20, 0.48, 0.89, 0.62))
+    # valores ilustrativos: proporciones de conversión sin ponderar de Tacna (ENDES 2024)
     P[1, ] <- c(0.750, 0.200, 0.040, 0.010, 0.000)
     P[2, ] <- c(0.050, 0.450, 0.480, 0.020, 0.000)
     P[3, ] <- c(0.010, 0.090, 0.005, 0.890, 0.005)
