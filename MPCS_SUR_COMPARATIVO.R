@@ -7,10 +7,12 @@
 # NOTE: Region-specific implementation (Tables 2 and 6-10 of the manuscript).
 # The conditional conversion proportions (E2->E3, E3->E4, E4->E5) are computed
 # per region with estimar_tasas_transversal(); E1->E2 is stipulated at d = 0.20.
-# The pooled scenario (Section 3.6) is run by MPCS_SUR_COMPARATIVO_CSV.R.
-# The robustness block below compares region-specific rates against pooled
-# rates computed from the data (not against hardcoded literature values),
-# keeping the comparison reproducible across years and regions.
+# Section 3.6 robustness blocks at the end of this script compare region-specific
+# rates against (a) the calibrated Shiny values t = 0.48/0.89/0.62 (d = 0.20),
+# as reported in the manuscript, and (b) pooled rates computed from the data.
+# MPCS_SUR_COMPARATIVO_CSV.R runs the pooled scenario on the public demo_data.csv.
+# Supplementary blocks at the end also reproduce: extreme-rate scenarios (Tacna),
+# the CV of I_MPCS under random weights, and the nudge-mass share on E1->E2.
 
 # --- PACKAGES ---
 paquetes <- c("haven", "dplyr", "tidyr", "ggplot2", "igraph",
@@ -736,7 +738,7 @@ if (!is.null(resultados[[1]]$df)) {
               res_dx$tasas[1], res_dx$tasas[2], res_dx$tasas[3]))
 }
 
-cat(sprintf("Publicado (3 tasas):             t1=0.4800  t2=0.8900  t3=0.6200\n\n"))
+cat(sprintf("Calibrado (Shiny, 3 tasas):    t2=0.4800  t3=0.8900  t4=0.6200  (d=0.20)\n\n"))
 
 # =============================================================================
 # TABLA 7
@@ -798,7 +800,7 @@ for (nombre_region in names(resultados)) {
     TRUE ~ "Systemic multi-nudge"
   )
   
-  I_MPCS_default <- 0.35*I_G + 0.40*I_M + 0.25*I_J
+  I_MPCS_default <- res_reg$I_MPCS   # valor de la Tabla 6 (sin re-redondear componentes)
   tipo_default <- case_when(
     I_MPCS_default < 0.25 ~ "Informational",
     I_MPCS_default < 0.50 ~ "Structural",
@@ -1041,7 +1043,7 @@ cat("\n=== ROBUSTEZ: TASAS PER-REGIÓN vs. POOLED ===\n")
 df_all <- do.call(rbind, lapply(resultados, function(r) r$df))
 res_pooled <- estimar_tasas_transversal(
   estados       = df_all$Estado_Markov,
-  orden_estados = estados_orden,
+  orden_estados = estados_ord,
   pesos         = df_all$PESO15_AMAS
 )
 tasas_pooled <- res_pooled$tasas[2:4]   # t2, t3, t4 pooled
@@ -1086,3 +1088,184 @@ write.csv(tabla_robustez, "MPCS_supplementary_robustez_pooled.csv", row.names = 
 cat(">> Guardada: MPCS_supplementary_robustez_pooled.csv\n")
 
 cat("\n✅ TODAS LAS FIGURAS Y TABLAS GENERADAS CORRECTAMENTE\n")
+
+# =============================================================================
+# ROBUSTEZ: per-región (Table 2) vs. CALIBRADO (valores de la calculadora Shiny)
+# Section 3.6, "Calibrated versus regional parameterization"
+# =============================================================================
+cat("\n=== ROBUSTEZ: TASAS PER-REGIÓN vs. CALIBRADAS (Shiny) ===\n")
+
+# Valores calibrados disponibles en la calculadora Shiny (E2->E3, E3->E4, E4->E5).
+# E1->E2 = d = 0.20 se fija dentro de procesar_region() cuando se pasan 3 tasas.
+TASAS_CALIBRADAS <- c(t2 = 0.48, t3 = 0.89, t4 = 0.62)
+cat(sprintf("Tasas calibradas: t2=%.2f  t3=%.2f  t4=%.2f  (d = 0.20)\n",
+            TASAS_CALIBRADAS[1], TASAS_CALIBRADAS[2], TASAS_CALIBRADAS[3]))
+
+tabla_calibrado <- data.frame(
+  Region = character(), N = integer(),
+  I_MPCS_per_region = numeric(),
+  I_MPCS_calibrado  = numeric(),
+  delta = numeric(),
+  Nodo_optimo_igual = character(),
+  Tipo_nudge_igual  = character(),
+  stringsAsFactors = FALSE
+)
+
+I_calib_vec <- numeric(0)
+
+for (reg in names(resultados)) {
+  r <- resultados[[reg]]
+  idx_reg <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
+  cod_reg <- regiones_sur[[idx_reg]]$codigo
+  
+  res_cal <- calcular_mpcs_numerico(df_raw, cod_reg, reg,
+                                    horizonte = 10, umbral = 0.10,
+                                    tasas_forzadas = as.numeric(TASAS_CALIBRADAS))
+  I_calib_vec[reg] <- res_cal$I_MPCS
+  
+  tabla_calibrado <- rbind(tabla_calibrado, data.frame(
+    Region = reg, N = r$N,
+    I_MPCS_per_region = round(r$I_MPCS, 4),
+    I_MPCS_calibrado  = round(res_cal$I_MPCS, 4),
+    delta = round(abs(r$I_MPCS - res_cal$I_MPCS), 4),
+    Nodo_optimo_igual = ifelse(identical(r$Nodo_optimo, res_cal$Nodo_optimo), "Yes", "No"),
+    Tipo_nudge_igual  = ifelse(identical(r$Tipo_nudge,  res_cal$Tipo_nudge),  "Yes", "No"),
+    stringsAsFactors = FALSE
+  ))
+}
+
+print(tabla_calibrado)
+
+orden_regional_igual <- all(order(tabla_calibrado$I_MPCS_per_region, decreasing = TRUE) ==
+                              order(tabla_calibrado$I_MPCS_calibrado,  decreasing = TRUE))
+cat(sprintf("\nDelta máximo: %.4f (%s)   Delta medio: %.4f\n",
+            max(tabla_calibrado$delta),
+            tabla_calibrado$Region[which.max(tabla_calibrado$delta)],
+            mean(tabla_calibrado$delta)))
+cat(sprintf("Orden regional preservado: %s | Nodo óptimo preservado: %s | Tipo de nudge preservado: %s\n",
+            ifelse(orden_regional_igual, "Yes", "No"),
+            ifelse(all(tabla_calibrado$Nodo_optimo_igual == "Yes"), "Yes", "No"),
+            ifelse(all(tabla_calibrado$Tipo_nudge_igual  == "Yes"), "Yes", "No")))
+write.csv(tabla_calibrado, "MPCS_supplementary_robustez_calibrado.csv", row.names = FALSE)
+cat(">> Guardada: MPCS_supplementary_robustez_calibrado.csv\n")
+
+# =============================================================================
+# SECTION 3.6 (Tacna): ESCENARIOS EXTREMOS DE LAS TASAS MARKOV
+#   (a) d +20%   (b) las cuatro tasas (d, t2, t3, t4) +20% simultáneamente
+# Mismo tratamiento que la Tabla 10: tasa*1.2, recortada a [0,1]; la matriz P se
+# normaliza por filas dentro de procesar_region()/construir_matriz_P().
+# =============================================================================
+cat("\n=== ESCENARIOS EXTREMOS DE TASAS (Section 3.6) ===\n")
+
+escenarios_extremos <- list(
+  "d +20%"                      = c(1.2, 1.0, 1.0, 1.0),
+  "four rates +20% (simultan.)" = c(1.2, 1.2, 1.2, 1.2)
+)
+
+tabla_extremos <- data.frame(
+  Region = character(), Scenario = character(),
+  I_MPCS_base = numeric(), I_MPCS_scenario = numeric(),
+  Tipo_nudge = character(), Margin_to_0.75 = numeric(),
+  stringsAsFactors = FALSE
+)
+
+for (reg in names(resultados)) {
+  r <- resultados[[reg]]
+  idx_reg <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
+  cod_reg <- regiones_sur[[idx_reg]]$codigo
+  
+  for (esc in names(escenarios_extremos)) {
+    tasas_esc <- pmin(pmax(as.numeric(r$tasas) * escenarios_extremos[[esc]], 0), 1)
+    res_esc <- calcular_mpcs_numerico(df_raw, cod_reg, reg,
+                                      horizonte = 10, umbral = 0.10,
+                                      tasas_forzadas = tasas_esc)
+    tabla_extremos <- rbind(tabla_extremos, data.frame(
+      Region = reg, Scenario = esc,
+      I_MPCS_base = round(r$I_MPCS, 4),
+      I_MPCS_scenario = round(res_esc$I_MPCS, 4),
+      Tipo_nudge = res_esc$Tipo_nudge,
+      Margin_to_0.75 = round(0.75 - res_esc$I_MPCS, 4),
+      stringsAsFactors = FALSE
+    ))
+  }
+}
+
+print(tabla_extremos)
+cat("\nTacna (región más cercana al límite 0.75):\n")
+print(tabla_extremos[tabla_extremos$Region == "Tacna", ])
+write.csv(tabla_extremos, "MPCS_supplementary_extreme_rates.csv", row.names = FALSE)
+cat(">> Guardada: MPCS_supplementary_extreme_rates.csv\n")
+
+# =============================================================================
+# SECTION 3.4 / LIMITATIONS: COEFICIENTE DE VARIACIÓN DEL ÍNDICE (10,000 sim.)
+# Usa los vectores I_MPCS_sim guardados en sim_por_region (Tabla 8).
+# =============================================================================
+cat("\n=== COEFICIENTE DE VARIACIÓN DE I_MPCS (pesos aleatorios) ===\n")
+cv_region <- sapply(sim_por_region, function(x) 100 * sd(x) / mean(x))
+tabla_cv <- data.frame(Region = names(cv_region), CV_pct = round(as.numeric(cv_region), 1),
+                       stringsAsFactors = FALSE)
+print(tabla_cv)
+cat(sprintf("CV entre regiones: %.1f%% – %.1f%%\n", min(tabla_cv$CV_pct), max(tabla_cv$CV_pct)))
+write.csv(tabla_cv, "MPCS_supplementary_CV_weights.csv", row.names = FALSE)
+cat(">> Guardada: MPCS_supplementary_CV_weights.csv\n")
+
+# =============================================================================
+# LIMITATIONS (séptima): ¿DÓNDE ACTÚA LA MASA TRANSFERIDA POR EL NUDGE?
+# Masa transferida desde el estado i = k * P[i,i] * dist[i], i = E1..E4.
+#  (a) en la distribución inicial dist(0)
+#  (b) acumulada a lo largo del horizonte H = 10 bajo la dinámica con nudge
+# Se reporta la fracción que corresponde a E1 -> E2.
+# =============================================================================
+cat("\n=== MASA TRANSFERIDA POR EL NUDGE QUE ACTÚA SOBRE E1->E2 ===\n")
+
+H_masa <- 10
+tabla_masa <- data.frame(Region = character(), k = numeric(),
+                         Pct_E1_en_dist0 = numeric(),
+                         Share_E1E2_dist0 = numeric(),
+                         Share_E1E2_acum_H10 = numeric(),
+                         stringsAsFactors = FALSE)
+
+for (reg in names(resultados)) {
+  r  <- resultados[[reg]]
+  tt <- as.numeric(r$tasas)
+  Pb <- construir_matriz_P(tt[1], tt[2], tt[3], tt[4], estados_ord)
+  Pb <- Pb / rowSums(Pb)
+  k  <- r$k_rec
+  d0 <- as.numeric(r$dist_actual)
+  dP <- diag(Pb)[1:4]
+  
+  # (a) distribución inicial
+  w0 <- d0[1:4] * dP
+  share0 <- w0[1] / sum(w0)
+  
+  # (b) acumulada en H iteraciones con la matriz con nudge
+  Pn <- Pb
+  for (i in 1:(nrow(Pn) - 1)) {
+    av <- Pn[i, i] * k
+    Pn[i, i]   <- Pn[i, i] - av
+    Pn[i, i+1] <- Pn[i, i+1] + av
+    Pn[i, ]    <- Pn[i, ] / sum(Pn[i, ])
+  }
+  dist <- d0; num <- 0; den <- 0
+  for (h in 1:H_masa) {
+    num  <- num + dist[1] * dP[1]
+    den  <- den + sum(dist[1:4] * dP)
+    dist <- as.numeric(dist %*% Pn)
+  }
+  
+  tabla_masa <- rbind(tabla_masa, data.frame(
+    Region = reg, k = round(k, 4),
+    Pct_E1_en_dist0 = round(100 * d0[1], 1),
+    Share_E1E2_dist0 = round(100 * share0, 1),
+    Share_E1E2_acum_H10 = round(100 * num / den, 1),
+    stringsAsFactors = FALSE
+  ))
+}
+
+rownames(tabla_masa) <- NULL
+print(tabla_masa)
+cat(sprintf("Fracción en E1->E2 (dist0): %.1f%% – %.1f%% | acumulada (H=%d): %.1f%% – %.1f%%\n",
+            min(tabla_masa$Share_E1E2_dist0), max(tabla_masa$Share_E1E2_dist0), H_masa,
+            min(tabla_masa$Share_E1E2_acum_H10), max(tabla_masa$Share_E1E2_acum_H10)))
+write.csv(tabla_masa, "MPCS_supplementary_nudge_mass_E1E2.csv", row.names = FALSE)
+cat(">> Guardada: MPCS_supplementary_nudge_mass_E1E2.csv\n")
