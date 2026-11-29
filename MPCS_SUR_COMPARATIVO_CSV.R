@@ -2,21 +2,31 @@
 # MPCS — COMPARATIVE ANALYSIS: SOUTHERN PERU (H = 8, 10, 12)
 # =============================================================================
 # Regions: Apurimac, Arequipa, Cusco, Moquegua, Puno, Tacna
-# Source: DEMO DATA (synthetic CSV mimicking ENDES 2024 structure)
+# Source: demo_data.csv (public demonstration file; n = 7,206 rows, 30 variables,
+#         six regions identified by HV023, with sampling weights PESO15_AMAS).
+#         It has the same variable structure as the ENDES 2024 CSALUD01 module
+#         (plus HV023 from RECH0), without personal identifiers.
+#         [AUTHOR: state here how the file was produced (e.g., perturbed,
+#         resampled or simulated from the licensed microdata).]
 #
-# GENERALIZABLE VERSION — recalculates I_Markov from empirical distributions
-# =============================================================================
-# NOTE: This script recalculates all modular indices (I_Graph, I_Markov, 
-# I_Games) from the synthetic data. Outputs may differ from published values
-# by approximately 0.001. For bit-identical reproduction of Tables 6–10, 
-# use the Hardcode version.
+# IMPORTANT: demo_data.csv does NOT reproduce the values published in the
+# manuscript (Tables 2 and 6-10). Its state proportions and conversion rates
+# differ from those obtained with the licensed ENDES 2024 microdata, so this
+# script is intended only to exercise the workflow end to end. To reproduce
+# the published results, use MPCS_SUR_COMPARATIVO.R with the licensed
+# CSALUD01 and RECH0 files.
 #
-# INSTRUCTIONS FOR REVIEWERS:
-# 1. Place this script and demo_data.csv in the same folder.
-# 2. Run the entire script in R (RStudio or command line).
-# 3. All tables and figures will be generated automatically.
+# POOLED SCENARIO (auxiliary robustness check):
+# - This script applies POOLED conversion proportions, computed from the six
+#   regions together, to all regions. It is not the main region-specific
+#   analysis (Tables 6-10), and it is not the calibrated comparison reported
+#   in Section 3.6 (see MPCS_SUR_COMPARATIVO.R for both).
+# - The pooled proportions are computed from the data at runtime (not
+#   hardcoded). With demo_data.csv they will differ from the pooled values
+#   obtained with the licensed microdata.
+# - Classification of nudge type follows Table 4 of the manuscript and is
+#   applied on I_MPCS (not on k).
 # =============================================================================
-
 
 # --- PACKAGES ----------------------------------------------------------------
 packages <- c("dplyr", "tidyr", "ggplot2", "igraph",
@@ -55,24 +65,24 @@ W_DEFAULT <- c(w1 = 0.35, w2 = 0.40, w3 = 0.25)
 R_DEFAULT <- 0.65
 ESCALA_DEFAULT <- 1.5
 
+# States
+ESTADOS <- c("E1_Undiagnosed", "E2_Diagnosed_nonadherent",
+             "E3_Partial_adherence", "E4_Full_adherence", "E5_Metabolic_control")
+
 # =============================================================================
 # CORE FUNCTIONS
 # =============================================================================
 
-construir_matriz_markov <- function() {
+construir_matriz_markov <- function(t2, t3, t4) {
+  # Matrix structure fixed; only t2, t3, t4 are estimated (t1 = 0.20 stipulated)
   P <- matrix(c(
     0.750, 0.200, 0.040, 0.010, 0.000,
-    0.050, 0.450, 0.480, 0.020, 0.000,
-    0.010, 0.090, 0.005, 0.890, 0.005,
-    0.005, 0.010, 0.080, 0.285, 0.620,
+    0.050, 0.450, t2,    0.020, 0.000,
+    0.010, 0.090, 0.005, t3,    0.005,
+    0.005, 0.010, 0.080, 0.285, t4,
     0.000, 0.010, 0.020, 0.100, 0.870
-  ), nrow = 5, byrow = TRUE)
-
-  estados <- c("E1_Undiagnosed", "E2_Diagnosed_nonadherent", 
-               "E3_Partial_adherence", "E4_Full_adherence", "E5_Metabolic_control")
-  dimnames(P) <- list(estados, estados)
-  P <- P / rowSums(P)
-  return(P)
+  ), nrow = 5, byrow = TRUE, dimnames = list(ESTADOS, ESTADOS))
+  P / rowSums(P)
 }
 
 aplicar_nudge <- function(P, k) {
@@ -85,7 +95,8 @@ aplicar_nudge <- function(P, k) {
     P_n[i, i] <- P[i, i] - av
     P_n[i, i+1] <- P[i, i+1] + av
   }
-  return(P_n)
+  # Normalizar por filas para mantener matriz estocástica
+  P_n / rowSums(P_n)
 }
 
 simular_cadena_markov <- function(P, v0, n_periodos = 30) {
@@ -119,6 +130,25 @@ calcular_juegos <- function(alpha) {
   list(p_star = p_star, score = p_star, alpha = alpha)
 }
 
+estimar_tasas_pooled <- function(df, estados_orden, pesos = NULL) {
+  estados <- as.character(df$Estado_Markov)
+  validos <- !is.na(estados) & estados != ""
+  estados <- estados[validos]
+  if (!is.null(pesos)) pesos <- pesos[validos]
+  if (is.null(pesos)) pesos <- rep(1, length(estados))
+  
+  n <- sapply(estados_orden, function(e) sum(pesos[estados == e], na.rm = TRUE))
+  names(n) <- estados_orden
+  
+  tasas <- numeric(length(estados_orden) - 1)
+  for (j in 1:(length(estados_orden) - 1)) {
+    denom <- sum(n[j:length(estados_orden)])
+    num   <- sum(n[(j + 1):length(estados_orden)])
+    tasas[j] <- if (denom > 0) num / denom else 0
+  }
+  tasas
+}
+
 # =============================================================================
 # DATA PREPARATION (from CSV)
 # =============================================================================
@@ -129,7 +159,20 @@ df_raw <- df_raw %>% mutate(across(-HHID, ~as.numeric(as.character(.))))
 cat(sprintf("Total records: %d\n\n", nrow(df_raw)))
 
 # --- Derive all behavioral variables ---
+# Recoding of missing codes (verified against the ENDES 2024 codebooks):
+# - Categorical items: 8/9/98/99 = don't know / no response (missing).
+# - QS23 (age): 99 = no sabe (missing); 98 = 98+ years (valid, kept).
+# - Continuous measures: 98-99 are VALID values; only implausible codes
+#   (>= 900) are removed. This affects 4 observations (0.06% of the sample).
 df_proc <- df_raw %>%
+  mutate(
+    across(c(QSSEXO, QS25N, QS26, QS100, QS102, QS104, QS106, QS107, QS109,
+             QS111, QS113, QS200, QS208, QS213U, QS219U, QS700A, QS700B, QS700D),
+           ~ifelse(. %in% c(8,9,98,99), NA, .)),
+    QS23 = ifelse(QS23 == 99, NA, QS23),
+    across(c(QS900, QS901, QS903S, QS903D, QS905S, QS905D, QS907),
+           ~ifelse(. >= 900, NA, .))
+  ) %>%
   mutate(
     IMC = ifelse(!is.na(QS900) & !is.na(QS901) & QS901 > 0,
                  QS900 / (QS901/100)^2, NA),
@@ -177,6 +220,28 @@ df_proc <- df_raw %>%
   ))
 
 # =============================================================================
+# COMPUTE POOLED CONVERSION PROPORTIONS (auxiliary pooled scenario)
+# =============================================================================
+
+cat("\n=== COMPUTING POOLED CONVERSION PROPORTIONS ===\n")
+
+# PESO15_AMAS is included in demo_data.csv; fall back to unweighted
+# only if the column is absent (e.g., a user-supplied file)
+pesos_pooled <- if ("PESO15_AMAS" %in% names(df_proc)) df_proc$PESO15_AMAS else NULL
+
+tasas_pooled <- estimar_tasas_pooled(df_proc, ESTADOS, pesos_pooled)
+t1_pooled <- 0.20  # stipulated (E1->E2), not estimated
+t2_pooled <- tasas_pooled[2]  # E2->E3
+t3_pooled <- tasas_pooled[3]  # E3->E4
+t4_pooled <- tasas_pooled[4]  # E4->E5
+
+cat(sprintf("Pooled rates (computed from data): t2=%.4f  t3=%.4f  t4=%.4f\n",
+            t2_pooled, t3_pooled, t4_pooled))
+cat("Note: t1 (E1->E2) is stipulated at 0.20, not estimated.\n")
+
+P_base <- construir_matriz_markov(t2_pooled, t3_pooled, t4_pooled)
+
+# =============================================================================
 # MODULE 1: GRAPH THEORY (per region)
 # =============================================================================
 
@@ -184,11 +249,11 @@ calcular_grafo_region <- function(df_reg, threshold = 0.10) {
   graph_vars <- c("Dx_HTA", "Dx_DM", "Adh_farma", "HTA_medida", "IMC",
                   "Obesidad_abd", "Acceso_salud", "Fuma", "Alcohol",
                   "Dieta_sana", "Depresion_bin", "Educ_alta", "Tiene_seguro")
-
+  
   cor_mat <- df_reg %>%
     select(all_of(graph_vars)) %>%
     cor(use = "pairwise.complete.obs", method = "spearman")
-
+  
   edges_df <- which(abs(cor_mat) > threshold & cor_mat != 1, arr.ind = TRUE) %>%
     as.data.frame() %>%
     mutate(from = rownames(cor_mat)[row],
@@ -196,39 +261,39 @@ calcular_grafo_region <- function(df_reg, threshold = 0.10) {
            corr = cor_mat[cbind(row, col)]) %>%
     filter(row < col) %>%
     select(from, to, corr)
-
+  
   if (nrow(edges_df) < 1) {
     return(list(I_Graph = NA, optimal_node = NA, graph = NULL, centr = NULL))
   }
-
+  
   g <- graph_from_data_frame(edges_df, directed = FALSE)
   n_nodes <- vcount(g)
   if (n_nodes < 2) {
     return(list(I_Graph = NA, optimal_node = NA, graph = g, centr = NULL))
   }
-
+  
   max_degree <- max(degree(g))
   denom <- (n_nodes - 1) * (n_nodes - 2) / 2
-
+  
   centr <- data.frame(
     Variable = V(g)$name,
     Degree = degree(g),
     Betweenness = betweenness(g, normalized = FALSE)
   )
-
+  
   if (denom > 0) {
     centr$Betweenness_norm <- centr$Betweenness / denom
   } else {
     centr$Betweenness_norm <- 0
   }
-
+  
   centr$Nudge_impact <- 0.60 * centr$Betweenness_norm +
     0.40 * (centr$Degree / max_degree)
   centr <- centr %>% arrange(desc(Nudge_impact))
-
+  
   optimal_node <- centr$Variable[1]
   I_Graph <- centr$Nudge_impact[1]
-
+  
   list(I_Graph = I_Graph, optimal_node = optimal_node, graph = g, centr = centr)
 }
 
@@ -241,17 +306,14 @@ calcular_markov_region <- function(df_reg, P, H = 10) {
     filter(!is.na(Estado_Markov)) %>%
     count(Estado_Markov) %>%
     mutate(prop = n / sum(n))
-
-  estados <- c("E1_Undiagnosed", "E2_Diagnosed_nonadherent",
-               "E3_Partial_adherence", "E4_Full_adherence", "E5_Metabolic_control")
-
-  v0 <- sapply(estados, function(e) {
+  
+  v0 <- sapply(ESTADOS, function(e) {
     p <- state_table %>% filter(Estado_Markov == e) %>% pull(prop)
     ifelse(length(p) == 0, 0, p)
   })
   v0 <- as.numeric(v0)
-  names(v0) <- estados
-
+  names(v0) <- ESTADOS
+  
   I_Markov <- calcular_I_Markov(v0, P, H)
   list(I_Markov = I_Markov, v0 = v0, state_table = state_table)
 }
@@ -268,17 +330,18 @@ calcular_games_region <- function(df_reg) {
 }
 
 # =============================================================================
-# MODULE 4: INTEGRATION
+# MODULE 4: INTEGRATION — CLASIFICACIÓN CON I_MPCS (no con k)
 # =============================================================================
 
-calcular_I_MPCS <- function(I_Graph, I_Markov, I_Games, 
+calcular_I_MPCS <- function(I_Graph, I_Markov, I_Games,
                             w = W_DEFAULT, R = R_DEFAULT, escala = ESCALA_DEFAULT) {
   I_MPCS <- w[1] * I_Graph + w[2] * I_Markov + w[3] * I_Games
   k <- min(1, I_MPCS * R * escala)
+  # Clasificación sobre I_MPCS (Tabla 4), no sobre k
   tipo <- case_when(
-    k < 0.25 ~ "Informational",
-    k < 0.50 ~ "Structural",
-    k < 0.75 ~ "Normative",
+    I_MPCS < 0.25 ~ "Informational",
+    I_MPCS < 0.50 ~ "Structural",
+    I_MPCS < 0.75 ~ "Normative",
     TRUE ~ "Systemic multi-nudge"
   )
   list(I_MPCS = I_MPCS, k = k, tipo = tipo)
@@ -288,39 +351,37 @@ calcular_I_MPCS <- function(I_Graph, I_Markov, I_Games,
 # MAIN COMPUTATION: ALL REGIONS
 # =============================================================================
 
-cat("\n=== COMPUTING MPCS FOR ALL REGIONS ===\n")
-
-P_base <- construir_matriz_markov()
+cat("\n=== COMPUTING MPCS FOR ALL REGIONS (POOLED SCENARIO) ===\n")
 
 results_list <- list()
 
 for (region in south_regions) {
   reg_name <- region$name
   reg_code <- region$code
-
+  
   cat(sprintf("Processing %s...\n", reg_name))
-
+  
   df_reg <- df_proc %>% filter(HV023 == reg_code)
   n_reg <- nrow(df_reg)
-
+  
   # Module 1: Graph
   grafo_res <- calcular_grafo_region(df_reg, threshold = 0.10)
   I_Graph <- grafo_res$I_Graph
   opt_node <- grafo_res$optimal_node
-
-  # Module 2: Markov
+  
+  # Module 2: Markov (pooled P applied to all regions)
   markov_res <- calcular_markov_region(df_reg, P_base, H = 10)
   I_Markov <- markov_res$I_Markov
   v0_reg <- markov_res$v0
-
+  
   # Module 3: Games
   games_res <- calcular_games_region(df_reg)
   I_Games <- games_res$I_Games
   alpha_reg <- games_res$alpha
-
+  
   # Module 4: Integration
   mpcs_res <- calcular_I_MPCS(I_Graph, I_Markov, I_Games)
-
+  
   results_list[[reg_name]] <- list(
     Region = reg_name,
     Code = reg_code,
@@ -360,7 +421,7 @@ TABLE6_COMP <- do.call(rbind, lapply(results_list, function(r) {
 # Sort by I_MPCS descending
 TABLE6_COMP <- TABLE6_COMP %>% arrange(desc(I_MPCS))
 
-cat("\n--- TABLE 6 (Computed) ---\n")
+cat("\n--- TABLE 6 (Computed, POOLED SCENARIO) ---\n")
 print(TABLE6_COMP)
 
 # =============================================================================
@@ -372,55 +433,57 @@ analisis_sensibilidad <- function(I_Grafo, I_Markov, I_Juegos,
   if (is.null(I_Grafo) || is.na(I_Grafo)) I_Grafo <- 0.5
   if (is.null(I_Markov) || is.na(I_Markov)) I_Markov <- 0.5
   if (is.null(I_Juegos) || is.na(I_Juegos)) I_Juegos <- 0.5
-
+  
   set.seed(seed)
   pesos_sim <- matrix(NA, n_sim, 3)
   colnames(pesos_sim) <- c("w1", "w2", "w3")
-
+  
   for (i in 1:n_sim) {
     w <- runif(3)
     w <- w / sum(w)
     pesos_sim[i, ] <- w
   }
-
+  
   I_MPCS_sim <- apply(pesos_sim, 1, function(w) {
     w[1] * I_Grafo + w[2] * I_Markov + w[3] * I_Juegos
   })
-
+  
   k_sim <- pmin(1, I_MPCS_sim * R * escala)
-
+  
+  # Clasificación sobre I_MPCS_sim (Tabla 4), no sobre k_sim
   tipo_sim <- case_when(
-    k_sim < 0.25 ~ "Informational",
-    k_sim < 0.50 ~ "Structural",
-    k_sim < 0.75 ~ "Normative",
+    I_MPCS_sim < 0.25 ~ "Informational",
+    I_MPCS_sim < 0.50 ~ "Structural",
+    I_MPCS_sim < 0.75 ~ "Normative",
     TRUE ~ "Systemic multi-nudge"
   )
-
+  
   w_default <- c(0.35, 0.40, 0.25)
   I_MPCS_default <- w_default[1] * I_Grafo + w_default[2] * I_Markov + w_default[3] * I_Juegos
   k_default <- min(1, I_MPCS_default * R * escala)
-
+  
+  # Clasificación sobre I_MPCS_default, no sobre k_default
   tipo_default <- case_when(
-    k_default < 0.25 ~ "Informational",
-    k_default < 0.50 ~ "Structural",
-    k_default < 0.75 ~ "Normative",
+    I_MPCS_default < 0.25 ~ "Informational",
+    I_MPCS_default < 0.50 ~ "Structural",
+    I_MPCS_default < 0.75 ~ "Normative",
     TRUE ~ "Systemic multi-nudge"
   )
-
+  
   freq_tipo <- table(tipo_sim)
   tipo_mas_frecuente <- names(freq_tipo)[which.max(freq_tipo)]
   pct_mas_frecuente <- max(freq_tipo) / n_sim * 100
   pct_coincidencia <- sum(tipo_sim == tipo_default) / n_sim * 100
-
+  
   stats <- list(
     media = mean(I_MPCS_sim, na.rm = TRUE),
     sd = sd(I_MPCS_sim, na.rm = TRUE),
     cv = sd(I_MPCS_sim, na.rm = TRUE) / mean(I_MPCS_sim, na.rm = TRUE) * 100
   )
-
+  
   ic_inf <- quantile(I_MPCS_sim, 0.025, na.rm = TRUE)
   ic_sup <- quantile(I_MPCS_sim, 0.975, na.rm = TRUE)
-
+  
   list(
     I_MPCS_sim = I_MPCS_sim,
     tipo_sim = tipo_sim,
@@ -446,13 +509,13 @@ cat("\n=== GENERATING TABLE 7: Horizon Sensitivity ===\n")
 TABLE7_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   r <- results_list[[reg_name]]
   df_reg <- df_proc %>% filter(HV023 == r$Code)
-
+  
   I_vals <- sapply(HORIZONS, function(H) {
     markov_h <- calcular_markov_region(df_reg, P_base, H)
     mpcs_h <- calcular_I_MPCS(r$I_Graph, markov_h$I_Markov, r$I_Games)
     round(mpcs_h$I_MPCS, 4)
   })
-
+  
   data.frame(
     Region = reg_name,
     I_MPCS_H8 = I_vals[1],
@@ -473,7 +536,7 @@ cat("\n=== GENERATING TABLE 8: Weight Sensitivity ===\n")
 TABLE8_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   r <- results_list[[reg_name]]
   sens <- analisis_sensibilidad(r$I_Graph, r$I_Markov, r$I_Games, n_sim = 10000)
-
+  
   data.frame(
     Region = reg_name,
     I_MPCS_default = round(sens$I_MPCS_default, 4),
@@ -495,13 +558,13 @@ cat("\n=== GENERATING TABLE 9: Threshold Sensitivity ===\n")
 TABLE9_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   r <- results_list[[reg_name]]
   df_reg <- df_proc %>% filter(HV023 == r$Code)
-
+  
   thresholds <- c(0.05, 0.10, 0.15)
   opt_nodes <- sapply(thresholds, function(th) {
     g_res <- calcular_grafo_region(df_reg, threshold = th)
     ifelse(is.na(g_res$optimal_node), "NA", g_res$optimal_node)
   })
-
+  
   data.frame(
     Region = reg_name,
     Threshold_0.05 = opt_nodes[1],
@@ -519,36 +582,25 @@ print(TABLE9_COMP)
 
 cat("\n=== GENERATING TABLE 10: Complete Sensitivity ===\n")
 
-recalcular_mpcs_param <- function(fila, df_reg, t1 = 0.48, t2 = 0.89, t3 = 0.62,
+recalcular_mpcs_param <- function(fila, df_reg, t2 = t2_pooled, t3 = t3_pooled, t4 = t4_pooled,
                                   a_AA = 2.0, a_AR = NULL, a_RA = NULL, a_RR = NULL) {
   alpha <- mean(df_reg$Acceso_salud, na.rm = TRUE)
   alpha <- max(0, min(1, alpha))
   I_Grafo <- fila$I_Graph
-
-  # Recalculate Markov
-  estados <- c("E1_Undiagnosed", "E2_Diagnosed_nonadherent",
-               "E3_Partial_adherence", "E4_Full_adherence", "E5_Metabolic_control")
-
-  P <- matrix(c(
-    0.750, 0.200, 0.040, 0.010, 0.000,
-    0.050, 0.450, t1,    0.020, 0.000,
-    0.010, 0.090, 0.005, t2,    0.005,
-    0.005, 0.010, 0.080, 0.285, t3,
-    0.000, 0.010, 0.020, 0.100, 0.870
-  ), nrow = 5, byrow = TRUE, dimnames = list(estados, estados))
-  P <- P / rowSums(P)
-
+  
+  # Recalculate Markov with the given rates
+  P <- construir_matriz_markov(t2, t3, t4)
   markov_res <- calcular_markov_region(df_reg, P, H = 10)
   I_Markov <- markov_res$I_Markov
-
+  
   # Recalculate Games
   if (is.null(a_AR)) a_AR <- -(0.5 + 0.5 * (1 - alpha))
   if (is.null(a_RA)) a_RA <- 0.5 + 0.5 * alpha
   if (is.null(a_RR)) a_RR <- 0.5 + 0.5 * (1 - alpha)
-
+  
   p_star <- max(0, min(1, (a_RR - a_AR) / (a_AA - a_AR - a_RA + a_RR)))
   I_Games <- p_star
-
+  
   # Combine
   w <- c(0.35, 0.40, 0.25)
   I_MPCS <- w[1] * I_Grafo + w[2] * I_Markov + w[3] * I_Games
@@ -564,8 +616,8 @@ TABLE10_COMP <- data.frame(
   stringsAsFactors = FALSE
 )
 
-# Markov rates
-tasas_base <- c(t1 = 0.48, t2 = 0.89, t3 = 0.62)
+# Markov rates (pooled)
+tasas_base <- c(t2 = t2_pooled, t3 = t3_pooled, t4 = t4_pooled)
 variaciones <- c("minus20" = -0.20, "minus10" = -0.10, "plus10" = 0.10, "plus20" = 0.20)
 
 for (param_name in names(tasas_base)) {
@@ -573,35 +625,37 @@ for (param_name in names(tasas_base)) {
     v_pct <- variaciones[v_name]
     t_nueva <- tasas_base[param_name] * (1 + v_pct)
     t_nueva <- max(0, min(1, t_nueva))
-
+    
     I_MPCS_vals <- numeric(length(results_list))
     names(I_MPCS_vals) <- names(results_list)
-
+    
     for (i in seq_along(results_list)) {
       reg_name <- names(results_list)[i]
       r <- results_list[[reg_name]]
       df_reg <- df_proc %>% filter(HV023 == r$Code)
-
-      t1_i <- ifelse(param_name == "t1", t_nueva, tasas_base["t1"])
-      t2_i <- ifelse(param_name == "t2", t_nueva, tasas_base["t2"])
-      t3_i <- ifelse(param_name == "t3", t_nueva, tasas_base["t3"])
-
-      res <- recalcular_mpcs_param(TABLE6_COMP[i, ], df_reg, t1 = t1_i, t2 = t2_i, t3 = t3_i)
+      
+      t2_i <- ifelse(param_name == "t2", t_nueva, t2_pooled)
+      t3_i <- ifelse(param_name == "t3", t_nueva, t3_pooled)
+      t4_i <- ifelse(param_name == "t4", t_nueva, t4_pooled)
+      
+      res <- recalcular_mpcs_param(TABLE6_COMP[i, ], df_reg, t2 = t2_i, t3 = t3_i, t4 = t4_i)
       I_MPCS_vals[i] <- res$I_MPCS
     }
-
+    
     delta <- abs(I_MPCS_vals - TABLE6_COMP$I_MPCS)
     mean_delta <- round(mean(delta), 3)
-
+    
     rank_base <- order(TABLE6_COMP$I_MPCS, decreasing = TRUE)
     rank_new <- order(I_MPCS_vals, decreasing = TRUE)
     ranking_ok <- all(rank_base == rank_new)
-
-    k_vals <- pmin(1, I_MPCS_vals * 0.65 * 1.5)
-    tipos <- case_when(k_vals < 0.25 ~ "Informational", k_vals < 0.50 ~ "Structural",
-                       k_vals < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+    
+    # Clasificación con I_MPCS, no con k
+    tipos <- case_when(I_MPCS_vals < 0.25 ~ "Informational",
+                       I_MPCS_vals < 0.50 ~ "Structural",
+                       I_MPCS_vals < 0.75 ~ "Normative",
+                       TRUE ~ "Systemic multi-nudge")
     nudge_ok <- all(tipos == "Normative")
-
+    
     TABLE10_COMP <- rbind(TABLE10_COMP, data.frame(
       Parameter = param_name,
       Variation = paste0(ifelse(v_pct > 0, "+", ""), v_pct * 100, "%"),
@@ -618,39 +672,41 @@ for (param_name in c("a_AA", "a_AR", "a_RA", "a_RR")) {
   for (v_pct in c(-0.20, 0.20)) {
     I_MPCS_vals <- numeric(length(results_list))
     names(I_MPCS_vals) <- names(results_list)
-
+    
     for (i in seq_along(results_list)) {
       reg_name <- names(results_list)[i]
       r <- results_list[[reg_name]]
       df_reg <- df_proc %>% filter(HV023 == r$Code)
       alpha_reg <- mean(df_reg$Acceso_salud, na.rm = TRUE)
-
+      
       a_AR_base <- -(0.5 + 0.5 * (1 - alpha_reg))
       a_RA_base <- 0.5 + 0.5 * alpha_reg
       a_RR_base <- 0.5 + 0.5 * (1 - alpha_reg)
-
+      
       args <- list(fila = TABLE6_COMP[i, ], df_reg = df_reg)
       if (param_name == "a_AA") args$a_AA <- 2.0 * (1 + v_pct)
       if (param_name == "a_AR") args$a_AR <- a_AR_base * (1 + v_pct)
       if (param_name == "a_RA") args$a_RA <- a_RA_base * (1 + v_pct)
       if (param_name == "a_RR") args$a_RR <- a_RR_base * (1 + v_pct)
-
+      
       res <- do.call(recalcular_mpcs_param, args)
       I_MPCS_vals[i] <- res$I_MPCS
     }
-
+    
     delta <- abs(I_MPCS_vals - TABLE6_COMP$I_MPCS)
     mean_delta <- round(mean(delta), 3)
-
+    
     rank_base <- order(TABLE6_COMP$I_MPCS, decreasing = TRUE)
     rank_new <- order(I_MPCS_vals, decreasing = TRUE)
     ranking_ok <- all(rank_base == rank_new)
-
-    k_vals <- pmin(1, I_MPCS_vals * 0.65 * 1.5)
-    tipos <- case_when(k_vals < 0.25 ~ "Informational", k_vals < 0.50 ~ "Structural",
-                       k_vals < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+    
+    # Clasificación con I_MPCS, no con k
+    tipos <- case_when(I_MPCS_vals < 0.25 ~ "Informational",
+                       I_MPCS_vals < 0.50 ~ "Structural",
+                       I_MPCS_vals < 0.75 ~ "Normative",
+                       TRUE ~ "Systemic multi-nudge")
     nudge_ok <- all(tipos == "Normative")
-
+    
     TABLE10_COMP <- rbind(TABLE10_COMP, data.frame(
       Parameter = param_name,
       Variation = paste0(ifelse(v_pct > 0, "+", ""), v_pct * 100, "%"),
@@ -662,7 +718,7 @@ for (param_name in c("a_AA", "a_AR", "a_RA", "a_RR")) {
   }
 }
 
-cat("\n--- TABLE 10 (Computed) ---\n")
+cat("\n--- TABLE 10 (Computed, POOLED SCENARIO) ---\n")
 print(TABLE10_COMP)
 
 # =============================================================================
@@ -674,7 +730,7 @@ plot_markov_tree <- function(P, title = "Markov Transitions") {
   states_short <- c("E1", "E2", "E3", "E4", "E5")
   m <- nrow(P)
   nodes <- data.frame(id = 1:m, name = states_short, x = 1:m, y = 0)
-
+  
   transitions <- data.frame()
   for (i in 1:m) {
     for (j in 1:m) {
@@ -691,7 +747,7 @@ plot_markov_tree <- function(P, title = "Markov Transitions") {
     }
   }
   if (nrow(transitions) == 0) return(NULL)
-
+  
   ggplot() +
     geom_segment(data = transitions,
                  aes(x = from_x, xend = to_x, y = y_pos, yend = y_pos,
@@ -721,13 +777,13 @@ plot_markov_tree <- function(P, title = "Markov Transitions") {
 plot_evolutionary_game <- function(alpha, p_star, title = "Replicator Dynamics") {
   a_AA <- 2.0; a_AR <- -(0.5 + 0.5 * (1 - alpha))
   a_RA <- 0.5 + 0.5 * alpha; a_RR <- 0.5 + 0.5 * (1 - alpha)
-
+  
   p <- seq(0, 1, length.out = 100)
   f_A <- p * a_AA + (1 - p) * a_AR
   f_R <- p * a_RA + (1 - p) * a_RR
   dp_dt <- p * (1 - p) * (f_A - f_R)
   df <- data.frame(p = p, f_A = f_A, f_R = f_R, dp_dt = dp_dt)
-
+  
   p1 <- ggplot(df, aes(x = p)) +
     geom_line(aes(y = f_A, color = "Adopters"), linewidth = 1.2) +
     geom_line(aes(y = f_R, color = "Resisters"), linewidth = 1.2) +
@@ -744,7 +800,7 @@ plot_evolutionary_game <- function(alpha, p_star, title = "Replicator Dynamics")
     scale_color_manual(values = c("Adopters" = "#2E86AB", "Resisters" = "#E84855")) +
     labs(x = "Proportion of adopters (p)", y = "Expected payoff", color = "") +
     theme_minimal(base_size = 11) + theme(legend.position = "bottom", plot.title = element_blank())
-
+  
   p2 <- ggplot(df, aes(x = p, y = dp_dt)) +
     geom_hline(yintercept = 0, linetype = "dotted", color = "#7F8C8D") +
     geom_line(color = "#8E44AD", linewidth = 1.2) +
@@ -757,7 +813,7 @@ plot_evolutionary_game <- function(alpha, p_star, title = "Replicator Dynamics")
     scale_fill_manual(values = c("#E74C3C", "#2ECC71"), guide = "none") +
     labs(x = "Proportion of adopters (p)", y = "dp/dt") +
     theme_minimal(base_size = 11) + theme(plot.title = element_blank())
-
+  
   p1 + p2 + plot_annotation(title = title,
                             subtitle = paste0("alpha = ", round(alpha, 3), " | p* = ", round(p_star, 3)),
                             theme = theme(plot.title = element_text(face = "bold", size = 14, hjust = 0.5),
@@ -782,7 +838,7 @@ p_ranking <- ggplot(TABLE6_COMP,
   coord_flip() +
   labs(
     title = "MPCS Index by Region — Southern Peru (H=10)",
-    subtitle = "Computed from synthetic demo data (ENDES 2024 structure)",
+    subtitle = "POOLED SCENARIO (auxiliary): pooled conversion proportions applied to all regions",
     x = "", y = "MPCS Index", fill = "Recommended nudge type"
   ) +
   theme_minimal(base_size = 13) +
@@ -791,8 +847,8 @@ p_ranking <- ggplot(TABLE6_COMP,
         plot.subtitle = element_text(color = "#5D6D7E")) +
   ylim(0, max(TABLE6_COMP$I_MPCS) * 1.25)
 
-ggsave("Figure1_MPCS_ranking_H10_computed.png", p_ranking, width = 11, height = 7, dpi = 150)
-cat(">> Figure 1 saved: Figure1_MPCS_ranking_H10_computed.png\n")
+ggsave("Figure1_MPCS_ranking_H10_pooled.png", p_ranking, width = 11, height = 7, dpi = 150)
+cat(">> Figure 1 saved: Figure1_MPCS_ranking_H10_pooled.png\n")
 
 # =============================================================================
 # FIGURE 2: State Distribution
@@ -826,15 +882,15 @@ p_states <- ggplot(states_comp, aes(x = Region, y = Pct, fill = Estado_Short)) +
     "E5: Metabolic\ncontrol" = "#1A8754"
   )) +
   labs(title = "Behavioral State Distribution — Southern Peru",
-       subtitle = "Computed from synthetic demo data · MPCS Model",
+       subtitle = "Computed from demo_data.csv · POOLED SCENARIO",
        x = "Region", y = "Percentage (%)", fill = "State") +
   theme_minimal(base_size = 13) +
   theme(legend.position = "bottom", axis.text.x = element_text(angle = 20, hjust = 1),
         plot.title = element_text(face = "bold", size = 14),
         plot.subtitle = element_text(color = "#5D6D7E"))
 
-ggsave("Figure2_MPCS_states_H10_computed.png", p_states, width = 12, height = 7, dpi = 150)
-cat(">> Figure 2 saved: Figure2_MPCS_states_H10_computed.png\n")
+ggsave("Figure2_MPCS_states_H10_pooled.png", p_states, width = 12, height = 7, dpi = 150)
+cat(">> Figure 2 saved: Figure2_MPCS_states_H10_pooled.png\n")
 
 # =============================================================================
 # FIGURE 3: Markov Trajectories
@@ -847,25 +903,25 @@ traj_list <- list()
 for (reg_name in names(results_list)) {
   r <- results_list[[reg_name]]
   k_region <- r$k
-
+  
   sim_base <- simular_cadena_markov(P_base, r$v0, n_periodos = 30)
   P_nudge <- aplicar_nudge(P_base, k_region)
   sim_nudge <- simular_cadena_markov(P_nudge, r$v0, n_periodos = 30)
-
+  
   df_base <- as.data.frame(sim_base)
   colnames(df_base) <- colnames(sim_base)
   df_base$Periodo <- 0:(nrow(df_base) - 1)
   df_base$Region <- reg_name
   df_base$Condition <- "Without nudge"
   df_base$Adherence <- df_base$E4_Full_adherence + df_base$E5_Metabolic_control
-
+  
   df_nudge <- as.data.frame(sim_nudge)
   colnames(df_nudge) <- colnames(sim_nudge)
   df_nudge$Periodo <- 0:(nrow(df_nudge) - 1)
   df_nudge$Region <- reg_name
   df_nudge$Condition <- "With nudge (dynamic k)"
   df_nudge$Adherence <- df_nudge$E4_Full_adherence + df_nudge$E5_Metabolic_control
-
+  
   traj_list[[reg_name]] <- bind_rows(df_base, df_nudge)
 }
 
@@ -882,7 +938,7 @@ p_traj <- ggplot(traj_comp, aes(x = Periodo, y = Adherence, color = Region, line
   scale_color_manual(values = region_colors) +
   scale_y_continuous(labels = percent_format(), limits = c(0, 1)) +
   labs(title = "Adherence Trajectories — Southern Peru (H=10)",
-       subtitle = "MPCS Markov Chains · Computed from demo data · k calibrated per region",
+       subtitle = "POOLED SCENARIO · P_base common to all regions · k calibrated per region",
        x = "Period", y = "P(Full adherence + Metabolic control)", color = "Region", linetype = "Condition") +
   theme_minimal(base_size = 12) +
   theme(legend.position = "bottom", legend.box = "vertical",
@@ -891,8 +947,8 @@ p_traj <- ggplot(traj_comp, aes(x = Periodo, y = Adherence, color = Region, line
         strip.text = element_text(face = "bold", size = 11),
         panel.grid.minor = element_blank())
 
-ggsave("Figure3_MPCS_trajectories_H10_computed.png", p_traj, width = 13, height = 7, dpi = 150)
-cat(">> Figure 3 saved: Figure3_MPCS_trajectories_H10_computed.png\n")
+ggsave("Figure3_MPCS_trajectories_H10_pooled.png", p_traj, width = 13, height = 7, dpi = 150)
+cat(">> Figure 3 saved: Figure3_MPCS_trajectories_H10_pooled.png\n")
 
 # =============================================================================
 # FIGURE 4: Sensitivity Analysis (Tacna)
@@ -920,15 +976,15 @@ p_sens <- ggplot(df_sens, aes(x = I_MPCS, fill = Type)) +
            label = paste0("Default weights\nI_MPCS = ", round(sens_tacna$I_MPCS_default, 4)),
            hjust = 0, size = 3.5, color = "#C0392B") +
   scale_fill_manual(values = colors_filtered) +
-  labs(title = "Sensitivity Analysis — Tacna",
+  labs(title = "Sensitivity Analysis — Tacna (POOLED SCENARIO)",
        subtitle = "10,000 random combinations of weights w1, w2, w3",
        x = "MPCS Index", y = "Frequency", fill = "Nudge type") +
   theme_minimal(base_size = 13) +
   theme(legend.position = "bottom", plot.title = element_text(face = "bold"),
         panel.grid.minor = element_blank())
 
-ggsave("Figure4_MPCS_sensitivity_computed.png", p_sens, width = 10, height = 6, dpi = 150)
-cat(">> Figure 4 saved: Figure4_MPCS_sensitivity_computed.png\n")
+ggsave("Figure4_MPCS_sensitivity_pooled.png", p_sens, width = 10, height = 6, dpi = 150)
+cat(">> Figure 4 saved: Figure4_MPCS_sensitivity_pooled.png\n")
 
 # =============================================================================
 # BEHAVIORAL GRAPHS (all regions, all thresholds)
@@ -940,19 +996,19 @@ for (region in south_regions) {
   for (umbral in c(0.05, 0.10, 0.15)) {
     reg_name <- region$name
     df_reg <- df_proc %>% filter(HV023 == region$code)
-
+    
     g_res <- calcular_grafo_region(df_reg, threshold = umbral)
     if (is.null(g_res$graph)) next
-
+    
     g <- g_res$graph
     centr <- g_res$centr
     optimal_node <- g_res$optimal_node
-
+    
     impact_sorted <- centr$Nudge_impact[match(V(g)$name, centr$Variable)]
     node_size <- scales::rescale(impact_sorted, to = c(14, 30))
     node_color <- ifelse(V(g)$name == optimal_node, "#C0392B", "#F0DFC0")
     node_border <- ifelse(V(g)$name == optimal_node, "#8B1E1E", "#B8A67A")
-
+    
     edges_df <- as.data.frame(as_edgelist(g))
     colnames(edges_df) <- c("from", "to")
     corr_vals <- sapply(1:nrow(edges_df), function(i) {
@@ -964,18 +1020,18 @@ for (region in south_regions) {
       to <- edges_df$to[i]
       cor_mat[from, to]
     })
-
+    
     edge_color <- ifelse(corr_vals > 0, "#5B9BD5", "#D65B5B")
     edge_width <- scales::rescale(abs(corr_vals), to = c(0.6, 3.2))
-
+    
     set.seed(42)
     lay <- layout_with_fr(g, niter = 5000)
     lay <- norm_coords(lay, ymin = -1, ymax = 1, xmin = -1, xmax = 1) * 2.4
-
+    
     threshold_str <- gsub("\\.", "_", sprintf("%.2f", umbral))
     filename <- paste0("behavioral_graph_", tolower(gsub(" ", "_", reg_name)),
-                       "_thr", threshold_str, "_computed.png")
-
+                       "_thr", threshold_str, "_pooled.png")
+    
     png(filename, width = 1400, height = 1100, res = 150)
     par(mar = c(4, 1, 4, 1))
     plot(g, layout = lay, rescale = FALSE,
@@ -1001,18 +1057,18 @@ for (region in south_regions) {
 
 cat("\n=== GENERATING ADDITIONAL PLOTS ===\n")
 
-p_tree <- plot_markov_tree(P_base, "Markov Transitions")
+p_tree <- plot_markov_tree(P_base, "Markov Transitions (POOLED)")
 if (!is.null(p_tree)) {
-  ggsave("markov_tree_computed.png", p_tree, width = 10, height = 6, dpi = 150)
-  cat(">> Markov tree saved: markov_tree_computed.png\n")
+  ggsave("markov_tree_pooled.png", p_tree, width = 10, height = 6, dpi = 150)
+  cat(">> Markov tree saved: markov_tree_pooled.png\n")
 }
 
 tacna_alpha <- results_list[["Tacna"]]$games$alpha
 tacna_games <- results_list[["Tacna"]]$I_Games
-p_game <- plot_evolutionary_game(tacna_alpha, tacna_games, "Game Theory - Tacna")
+p_game <- plot_evolutionary_game(tacna_alpha, tacna_games, "Game Theory - Tacna (POOLED)")
 if (!is.null(p_game)) {
-  ggsave("evolutionary_game_tacna_computed.png", p_game, width = 12, height = 6, dpi = 150)
-  cat(">> Evolutionary game saved: evolutionary_game_tacna_computed.png\n")
+  ggsave("evolutionary_game_tacna_pooled.png", p_game, width = 12, height = 6, dpi = 150)
+  cat(">> Evolutionary game saved: evolutionary_game_tacna_pooled.png\n")
 }
 
 # =============================================================================
@@ -1021,11 +1077,11 @@ if (!is.null(p_game)) {
 
 cat("\n=== EXPORTING TABLES ===\n")
 
-write.csv(TABLE6_COMP, "MPCS_table6_H10_computed.csv", row.names = FALSE, fileEncoding = "UTF-8")
-write.csv(TABLE7_COMP, "MPCS_table7_horizon_sensitivity_computed.csv", row.names = FALSE, fileEncoding = "UTF-8")
-write.csv(TABLE8_COMP, "MPCS_table8_weight_sensitivity_computed.csv", row.names = FALSE, fileEncoding = "UTF-8")
-write.csv(TABLE9_COMP, "MPCS_table9_threshold_sensitivity_computed.csv", row.names = FALSE, fileEncoding = "UTF-8")
-write.csv(TABLE10_COMP, "MPCS_table10_complete_sensitivity_computed.csv", row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(TABLE6_COMP, "MPCS_table6_H10_pooled.csv", row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(TABLE7_COMP, "MPCS_table7_horizon_sensitivity_pooled.csv", row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(TABLE8_COMP, "MPCS_table8_weight_sensitivity_pooled.csv", row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(TABLE9_COMP, "MPCS_table9_threshold_sensitivity_pooled.csv", row.names = FALSE, fileEncoding = "UTF-8")
+write.csv(TABLE10_COMP, "MPCS_table10_complete_sensitivity_pooled.csv", row.names = FALSE, fileEncoding = "UTF-8")
 
 # =============================================================================
 # FINAL SUMMARY
@@ -1033,7 +1089,7 @@ write.csv(TABLE10_COMP, "MPCS_table10_complete_sensitivity_computed.csv", row.na
 
 cat("\n")
 cat("╔════════════════════════════════════════════════════════════════════════════════╗\n")
-cat("║     MPCS COMPUTED SUMMARY — SOUTHERN PERU (GENERALIZABLE VERSION)            ║\n")
+cat("║     MPCS SUMMARY — SOUTHERN PERU (AUXILIARY POOLED SCENARIO)                 ║\n")
 cat("╠════════════════════════════════════════════════════════════════════════════════╣\n")
 cat(sprintf("║  %-12s  %5s  %6s  %8s  %8s  %8s  %8s  %-15s║\n",
             "Region", "N", "alpha", "I_Graph", "I_Markov", "I_Games", "I_MPCS", "Nudge type"))
@@ -1048,21 +1104,21 @@ cat("╚════════════════════════
 
 cat("\n=== GENERATED FILES ===\n")
 cat("  TABLES:\n")
-cat("    1. MPCS_table6_H10_computed.csv\n")
-cat("    2. MPCS_table7_horizon_sensitivity_computed.csv\n")
-cat("    3. MPCS_table8_weight_sensitivity_computed.csv\n")
-cat("    4. MPCS_table9_threshold_sensitivity_computed.csv\n")
-cat("    5. MPCS_table10_complete_sensitivity_computed.csv\n")
+cat("    1. MPCS_table6_H10_pooled.csv\n")
+cat("    2. MPCS_table7_horizon_sensitivity_pooled.csv\n")
+cat("    3. MPCS_table8_weight_sensitivity_pooled.csv\n")
+cat("    4. MPCS_table9_threshold_sensitivity_pooled.csv\n")
+cat("    5. MPCS_table10_complete_sensitivity_pooled.csv\n")
 cat("  FIGURES:\n")
-cat("    6. Figure1_MPCS_ranking_H10_computed.png\n")
-cat("    7. Figure2_MPCS_states_H10_computed.png\n")
-cat("    8. Figure3_MPCS_trajectories_H10_computed.png\n")
-cat("    9. Figure4_MPCS_sensitivity_computed.png\n")
-cat("   10. behavioral_graph_*_thr*_computed.png (18 files)\n")
-cat("   11. markov_tree_computed.png\n")
-cat("   12. evolutionary_game_tacna_computed.png\n")
+cat("    6. Figure1_MPCS_ranking_H10_pooled.png\n")
+cat("    7. Figure2_MPCS_states_H10_pooled.png\n")
+cat("    8. Figure3_MPCS_trajectories_H10_pooled.png\n")
+cat("    9. Figure4_MPCS_sensitivity_pooled.png\n")
+cat("   10. behavioral_graph_*_thr*_pooled.png (18 files)\n")
+cat("   11. markov_tree_pooled.png\n")
+cat("   12. evolutionary_game_tacna_pooled.png\n")
 cat("==========================================\n")
 
-cat("\n✅ SCRIPT COMPLETED — GENERALIZABLE VERSION\n")
-cat("   All indices were computed from the synthetic demo_data.csv.\n")
-cat("   Compare with Hardcode version to verify consistency (~0.001 diff expected).\n")
+cat("\n✅ SCRIPT COMPLETED — POOLED SCENARIO\n")
+cat("   Auxiliary pooled scenario on demo_data.csv; it does not reproduce Tables 2 and 6-10.\n")
+cat("   For the region-specific analysis (Tables 6–10), use MPCS_SUR_COMPARATIVO.R.\n")
