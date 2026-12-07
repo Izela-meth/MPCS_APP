@@ -38,6 +38,15 @@ library(dplyr); library(tidyr)
 library(ggplot2); library(igraph); library(scales); library(gridExtra)
 library(patchwork)
 
+# --- SAFE PRINTING -----------------------------------------------------------
+# On some Windows machines App Control blocks utf8.dll. Printing a tibble goes
+# through pillar -> utf8 and aborts the script before the write.csv calls, so
+# the tables appear never to be generated. Print base data.frames inside try().
+ver <- function(x) {
+  try(print(as.data.frame(x)), silent = TRUE)
+  invisible(NULL)
+}
+
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
@@ -73,13 +82,14 @@ ESTADOS <- c("E1_Undiagnosed", "E2_Diagnosed_nonadherent",
 # CORE FUNCTIONS
 # =============================================================================
 
-construir_matriz_markov <- function(t2, t3, t4) {
-  # Matrix structure fixed; only t2, t3, t4 are estimated (t1 = 0.20 stipulated)
+construir_matriz_markov <- function(t1, t2, t3) {
+  # Estructura de la matriz fija (Tabla 1). d = E1->E2 = 0.20 estipulada;
+  # t1 = E2->E3, t2 = E3->E4, t3 = E4->E5 son las proporciones de conversión.
   P <- matrix(c(
     0.750, 0.200, 0.040, 0.010, 0.000,
-    0.050, 0.450, t2,    0.020, 0.000,
-    0.010, 0.090, 0.005, t3,    0.005,
-    0.005, 0.010, 0.080, 0.285, t4,
+    0.050, 0.450, t1,    0.020, 0.000,
+    0.010, 0.090, 0.005, t2,    0.005,
+    0.005, 0.010, 0.080, 0.285, t3,
     0.000, 0.010, 0.020, 0.100, 0.870
   ), nrow = 5, byrow = TRUE, dimnames = list(ESTADOS, ESTADOS))
   P / rowSums(P)
@@ -127,7 +137,9 @@ calcular_juegos <- function(alpha) {
   denominador <- a_AA - a_AR - a_RA + a_RR
   p_star <- numerador / denominador
   p_star <- max(0, min(1, p_star))
-  list(p_star = p_star, score = p_star, alpha = alpha)
+  # I_Games = 1 - p*: mayor masa crítica = contexto menos favorable.
+  # Se orienta como apalancamiento, igual que I_Graph e I_Markov.
+  list(p_star = p_star, I_Games = 1 - p_star, score = 1 - p_star, alpha = alpha)
 }
 
 estimar_tasas_pooled <- function(df, estados_orden, pesos = NULL) {
@@ -231,15 +243,15 @@ pesos_pooled <- if ("PESO15_AMAS" %in% names(df_proc)) df_proc$PESO15_AMAS else 
 
 tasas_pooled <- estimar_tasas_pooled(df_proc, ESTADOS, pesos_pooled)
 t1_pooled <- 0.20  # stipulated (E1->E2), not estimated
-t2_pooled <- tasas_pooled[2]  # E2->E3
-t3_pooled <- tasas_pooled[3]  # E3->E4
-t4_pooled <- tasas_pooled[4]  # E4->E5
+t1_pooled <- tasas_pooled[2]  # E2->E3
+t2_pooled <- tasas_pooled[3]  # E3->E4
+t3_pooled <- tasas_pooled[4]  # E4->E5
 
-cat(sprintf("Pooled rates (computed from data): t2=%.4f  t3=%.4f  t4=%.4f\n",
-            t2_pooled, t3_pooled, t4_pooled))
+cat(sprintf("Pooled rates (computed from data): t1=%.4f  t2=%.4f  t3=%.4f\n",
+            t1_pooled, t2_pooled, t3_pooled))
 cat("Note: t1 (E1->E2) is stipulated at 0.20, not estimated.\n")
 
-P_base <- construir_matriz_markov(t2_pooled, t3_pooled, t4_pooled)
+P_base <- construir_matriz_markov(t1_pooled, t2_pooled, t3_pooled)
 
 # =============================================================================
 # MODULE 1: GRAPH THEORY (per region)
@@ -326,7 +338,7 @@ calcular_games_region <- function(df_reg) {
   alpha <- mean(df_reg$Acceso_salud, na.rm = TRUE)
   alpha <- max(0, min(1, alpha))
   res <- calcular_juegos(alpha)
-  list(I_Games = res$p_star, alpha = alpha)
+  list(I_Games = 1 - res$p_star, p_star = res$p_star, alpha = alpha)
 }
 
 # =============================================================================
@@ -422,7 +434,7 @@ TABLE6_COMP <- do.call(rbind, lapply(results_list, function(r) {
 TABLE6_COMP <- TABLE6_COMP %>% arrange(desc(I_MPCS))
 
 cat("\n--- TABLE 6 (Computed, POOLED SCENARIO) ---\n")
-print(TABLE6_COMP)
+ver(TABLE6_COMP)
 
 # =============================================================================
 # SENSITIVITY ANALYSIS FUNCTIONS
@@ -525,7 +537,7 @@ TABLE7_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   )
 })) %>% arrange(desc(I_MPCS_H10))
 
-print(TABLE7_COMP)
+ver(TABLE7_COMP)
 
 # =============================================================================
 # TABLE 8: Sensitivity on Weights
@@ -547,7 +559,7 @@ TABLE8_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   )
 }))
 
-print(TABLE8_COMP)
+ver(TABLE8_COMP)
 
 # =============================================================================
 # TABLE 9: Sensitivity on Correlation Threshold
@@ -574,7 +586,7 @@ TABLE9_COMP <- do.call(rbind, lapply(names(results_list), function(reg_name) {
   )
 }))
 
-print(TABLE9_COMP)
+ver(TABLE9_COMP)
 
 # =============================================================================
 # TABLE 10: Complete Sensitivity (Markov + Game Theory parameters)
@@ -582,14 +594,14 @@ print(TABLE9_COMP)
 
 cat("\n=== GENERATING TABLE 10: Complete Sensitivity ===\n")
 
-recalcular_mpcs_param <- function(fila, df_reg, t2 = t2_pooled, t3 = t3_pooled, t4 = t4_pooled,
+recalcular_mpcs_param <- function(fila, df_reg, t1 = t1_pooled, t2 = t2_pooled, t3 = t3_pooled,
                                   a_AA = 2.0, a_AR = NULL, a_RA = NULL, a_RR = NULL) {
   alpha <- mean(df_reg$Acceso_salud, na.rm = TRUE)
   alpha <- max(0, min(1, alpha))
   I_Grafo <- fila$I_Graph
   
   # Recalculate Markov with the given rates
-  P <- construir_matriz_markov(t2, t3, t4)
+  P <- construir_matriz_markov(t1, t2, t3)
   markov_res <- calcular_markov_region(df_reg, P, H = 10)
   I_Markov <- markov_res$I_Markov
   
@@ -599,7 +611,7 @@ recalcular_mpcs_param <- function(fila, df_reg, t2 = t2_pooled, t3 = t3_pooled, 
   if (is.null(a_RR)) a_RR <- 0.5 + 0.5 * (1 - alpha)
   
   p_star <- max(0, min(1, (a_RR - a_AR) / (a_AA - a_AR - a_RA + a_RR)))
-  I_Games <- p_star
+  I_Games <- 1 - p_star   # orientación de apalancamiento (ver nota en calcular_juegos)
   
   # Combine
   w <- c(0.35, 0.40, 0.25)
@@ -617,7 +629,7 @@ TABLE10_COMP <- data.frame(
 )
 
 # Markov rates (pooled)
-tasas_base <- c(t2 = t2_pooled, t3 = t3_pooled, t4 = t4_pooled)
+tasas_base <- c(t1 = t1_pooled, t2 = t2_pooled, t3 = t3_pooled)
 variaciones <- c("minus20" = -0.20, "minus10" = -0.10, "plus10" = 0.10, "plus20" = 0.20)
 
 for (param_name in names(tasas_base)) {
@@ -634,11 +646,11 @@ for (param_name in names(tasas_base)) {
       r <- results_list[[reg_name]]
       df_reg <- df_proc %>% filter(HV023 == r$Code)
       
+      t1_i <- ifelse(param_name == "t1", t_nueva, t1_pooled)
       t2_i <- ifelse(param_name == "t2", t_nueva, t2_pooled)
       t3_i <- ifelse(param_name == "t3", t_nueva, t3_pooled)
-      t4_i <- ifelse(param_name == "t4", t_nueva, t4_pooled)
       
-      res <- recalcular_mpcs_param(TABLE6_COMP[i, ], df_reg, t2 = t2_i, t3 = t3_i, t4 = t4_i)
+      res <- recalcular_mpcs_param(TABLE6_COMP[i, ], df_reg, t1 = t1_i, t2 = t2_i, t3 = t3_i)
       I_MPCS_vals[i] <- res$I_MPCS
     }
     
@@ -719,7 +731,7 @@ for (param_name in c("a_AA", "a_AR", "a_RA", "a_RR")) {
 }
 
 cat("\n--- TABLE 10 (Computed, POOLED SCENARIO) ---\n")
-print(TABLE10_COMP)
+ver(TABLE10_COMP)
 
 # =============================================================================
 # PLOT FUNCTIONS
