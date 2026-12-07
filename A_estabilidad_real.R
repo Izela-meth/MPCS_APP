@@ -60,7 +60,7 @@ vars_grafo <- c("Dx_HTA", "Dx_DM", "Adh_farma", "HTA_medida", "IMC",
                 "Dieta_sana", "Depresion_bin", "Educ_alta", "Tiene_seguro")
 
 # --- IMPACT INDEX (identical to Module 1 of MPCS_SUR_COMPARATIVO.R) ---
-impacto_nodos <- function(mat_cor, umbral, vars) {
+impacto_nodos <- function(mat_cor, umbral, vars, w_centr = 0.60, w_grado = 0.40) {
   mat_cor[is.na(mat_cor)] <- 0
   idx <- which(abs(mat_cor) > umbral & mat_cor != 1, arr.ind = TRUE)
   out <- setNames(rep(0, length(vars)), vars)
@@ -77,8 +77,8 @@ impacto_nodos <- function(mat_cor, umbral, vars) {
   n_nodos <- vcount(g)
   denom <- (n_nodos - 1) * (n_nodos - 2) / 2
   centr$Intermediacion_norm <- if (denom > 0) centr$Intermediacion / denom else 0
-  centr$Impacto <- round(0.60 * centr$Intermediacion_norm +
-                         0.40 * (centr$Grado / grado_max), 4)
+  centr$Impacto <- round(w_centr * centr$Intermediacion_norm +
+                         w_grado * (centr$Grado / grado_max), 4)
   out[centr$Variable] <- centr$Impacto
   out
 }
