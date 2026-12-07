@@ -25,10 +25,35 @@ library(ggplot2); library(igraph); library(scales); library(gridExtra)
 library(patchwork)
 
 # =============================================================================
+# IMPRESIÓN SEGURA
+# -----------------------------------------------------------------------------
+# En algunos equipos Windows App Control / Smart App Control bloquea utf8.dll.
+# Imprimir un tibble pasa por pillar -> utf8 y aborta el script ANTES de llegar
+# a los write.csv, de modo que las tablas "no se generan". Aquí todo se imprime
+# como data.frame base y dentro de try(): un fallo de impresión nunca detiene
+# el análisis ni la escritura de archivos.
+# =============================================================================
+ver <- function(x) {
+  try(print(as.data.frame(x)), silent = TRUE)
+  invisible(NULL)
+}
+
+# =============================================================================
 # CONFIGURATION
 # =============================================================================
 ruta_csalud <- "data/CSALUD01_2024.dta"
 ruta_rech0  <- "data/RECH0_2024.dta"
+
+# Si los .dta están junto al script en lugar de en data/, se usan desde ahí
+# y no se abre el diálogo de selección.
+if (!file.exists(ruta_csalud) && file.exists("CSALUD01_2024.dta")) {
+  ruta_csalud <- "CSALUD01_2024.dta"
+  cat("CSALUD01_2024.dta encontrado en el directorio de trabajo.\n")
+}
+if (!file.exists(ruta_rech0) && file.exists("RECH0_2024.dta")) {
+  ruta_rech0 <- "RECH0_2024.dta"
+  cat("RECH0_2024.dta encontrado en el directorio de trabajo.\n")
+}
 
 if (!file.exists(ruta_csalud)) {
   cat("File not found. Please select CSALUD01_2024.dta manually...\n")
@@ -50,7 +75,7 @@ regiones_sur <- list(
 
 # =============================================================================
 # FUNCIÓN: estimar_tasas_transversal
-# Devuelve m-1 tasas: t1 (E1→E2), t2 (E2→E3), t3 (E3→E4), t4 (E4→E5)
+# Devuelve m-1 tasas: d (E1→E2), t1 (E2→E3), t2 (E3→E4), t3 (E4→E5)
 # =============================================================================
 estimar_tasas_transversal <- function(estados, orden_estados = NULL,
                                       pesos = NULL) {
@@ -82,13 +107,19 @@ estimar_tasas_transversal <- function(estados, orden_estados = NULL,
 # =============================================================================
 # FUNCIÓN: construir_matriz_P
 # =============================================================================
-construir_matriz_P <- function(t1, t2, t3, t4, estados_orden) {
+construir_matriz_P <- function(d, t1, t2, t3, estados_orden, escala_retroceso = 1) {
+  # Notación idéntica al manuscrito (Tabla 2): d = E1->E2 estipulada;
+  # t1 = E2->E3, t2 = E3->E4, t3 = E4->E5.
+  # escala_retroceso multiplica los flujos fijos de retroceso y no adyacentes
+  # (0.04, 0.01, 0.05, 0.02, 0.09, 0.005, 0.005, 0.01, 0.08, 0.01, 0.02, 0.10).
+  # escala_retroceso = 1 reproduce exactamente la Tabla 1 del manuscrito.
+  s <- escala_retroceso
   P <- matrix(0, 5, 5, dimnames = list(estados_orden, estados_orden))
-  P[1, ] <- c(0,     t1,   0.04,  0.01,  0.00)
-  P[2, ] <- c(0.05,  0,    t2,    0.02,  0.00)
-  P[3, ] <- c(0.01,  0.09, 0,     t3,    0.005)
-  P[4, ] <- c(0.005, 0.01, 0.08,  0,     t4)
-  P[5, ] <- c(0.00,  0.01, 0.02,  0.10,  0.87)
+  P[1, ] <- c(0,          d,          0.04 * s,  0.01 * s,  0.00)
+  P[2, ] <- c(0.05 * s,   0,          t1,        0.02 * s,  0.00)
+  P[3, ] <- c(0.01 * s,   0.09 * s,   0,         t2,        0.005 * s)
+  P[4, ] <- c(0.005 * s,  0.01 * s,   0.08 * s,  0,         t3)
+  P[5, ] <- c(0.00,       0.01 * s,   0.02 * s,  0.10 * s,  0.87)
   
   for (i in 1:5) {
     P[i, i] <- 1 - sum(P[i, -i])
@@ -219,6 +250,9 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
                             tasas_forzadas = NULL,
                             a_AA = NULL, a_AR = NULL, a_RA = NULL, a_RR = NULL,
                             generar_graficos = TRUE,
+                            w_centr = 0.60, w_grado = 0.40,
+                            escala_retroceso = 1,
+                            pesos = c(0.35, 0.40, 0.25),
                             verbose = TRUE) {
   
   if (verbose) cat(sprintf(">> Processing: %s (HV023 = %d)...\n", nombre_region, codigo_region))
@@ -304,7 +338,10 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   if (is.null(a_RA)) a_RA <- 0.5 + 0.5 * alpha
   if (is.null(a_RR)) a_RR <- 0.5 + 0.5 * (1 - alpha)
   p_estrella <- max(0, min(1, (a_RR - a_AR) / (a_AA - a_AR - a_RA + a_RR)))
-  I_juegos <- p_estrella
+  # I_Games = 1 - p*: una masa crítica mayor = contexto MENOS favorable.
+  # Se invierte para alinear el módulo con la orientación de apalancamiento
+  # de I_Graph e I_Markov. p* se conserva aparte para reportarla.
+  I_juegos <- 1 - p_estrella
   
   # --- Grafo ---
   vars_grafo <- c("Dx_HTA","Dx_DM","Adh_farma","HTA_medida","IMC",
@@ -325,7 +362,7 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   n_nodos <- vcount(g)
   denom <- (n_nodos - 1) * (n_nodos - 2) / 2
   centr$Intermediacion_norm <- if (denom > 0) centr$Intermediacion / denom else 0
-  centr$Impacto_nudge <- round(0.60 * centr$Intermediacion_norm + 0.40 * (centr$Grado / grado_max), 4)
+  centr$Impacto_nudge <- round(w_centr * centr$Intermediacion_norm + w_grado * (centr$Grado / grado_max), 4)
   centr <- centr %>% arrange(desc(Impacto_nudge))
   
   nodo_optimo <- centr$Variable[1]
@@ -362,31 +399,31 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   
   # --- Tasas: forzadas (3 o 4) o estimadas ---
   if (!is.null(tasas_forzadas) && length(tasas_forzadas) == 3) {
-    t1 <- 0.20
-    t2 <- tasas_forzadas[1]
-    t3 <- tasas_forzadas[2]
-    t4 <- tasas_forzadas[3]
-    if (verbose) cat(sprintf("   Tasas FORZADAS (3): E1→E2=0.20  E2→E3=%.4f  E3→E4=%.4f  E4→E5=%.4f\n",
-                             t2, t3, t4))
-  } else if (!is.null(tasas_forzadas) && length(tasas_forzadas) == 4) {
+    d <- 0.20
     t1 <- tasas_forzadas[1]
     t2 <- tasas_forzadas[2]
     t3 <- tasas_forzadas[3]
-    t4 <- tasas_forzadas[4]
+    if (verbose) cat(sprintf("   Tasas FORZADAS (3): E1→E2=0.20  E2→E3=%.4f  E3→E4=%.4f  E4→E5=%.4f\n",
+                             t1, t2, t3))
+  } else if (!is.null(tasas_forzadas) && length(tasas_forzadas) == 4) {
+    d <- tasas_forzadas[1]
+    t1 <- tasas_forzadas[2]
+    t2 <- tasas_forzadas[3]
+    t3 <- tasas_forzadas[4]
     if (verbose) cat(sprintf("   Tasas FORZADAS (4): E1→E2=%.4f  E2→E3=%.4f  E3→E4=%.4f  E4→E5=%.4f\n",
-                             t1, t2, t3, t4))
+                             d, t1, t2, t3))
   } else {
     res_tasas <- estimar_tasas_transversal(
       estados       = df$Estado_Markov,
       orden_estados = estados_orden,
       pesos         = if ("PESO15_AMAS" %in% names(df)) df$PESO15_AMAS else NULL
     )
-    t1 <- 0.20
-    t2 <- res_tasas$tasas[2]
-    t3 <- res_tasas$tasas[3]
-    t4 <- res_tasas$tasas[4]
-    if (verbose) cat(sprintf("   Tasas: t1(E1→E2)=0.2000 (calibrada)  t2=%.4f  t3=%.4f  t4=%.4f  (n_ind=%d, suma_pesos=%.0f)\n",
-                             t2, t3, t4, nrow(df), res_tasas$n_total))
+    d <- 0.20
+    t1 <- res_tasas$tasas[2]
+    t2 <- res_tasas$tasas[3]
+    t3 <- res_tasas$tasas[4]
+    if (verbose) cat(sprintf("   Tasas: d(E1→E2)=0.2000 (calibrada)  t1=%.4f  t2=%.4f  t3=%.4f  (n_ind=%d, suma_pesos=%.0f)\n",
+                             t1, t2, t3, nrow(df), res_tasas$n_total))
   }
   
   dist_actual <- tabla_est %>% arrange(Estado_Markov) %>% pull(Pct) / 100
@@ -397,7 +434,7 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   }
   dist_actual <- dist_actual / sum(dist_actual)
   
-  P_base <- construir_matriz_P(t1, t2, t3, t4, estados_orden)
+  P_base <- construir_matriz_P(d, t1, t2, t3, estados_orden, escala_retroceso)
   P_base <- P_base / rowSums(P_base)
   
   # --- Gráficos de Markov y juego evolutivo (por región) ---
@@ -432,7 +469,7 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
   idx_h <- min(horizonte + 1, nrow(sim_base))
   I_markov <- max(0, min(1, sim_base[idx_h, "E4_Adherencia_plena"] + sim_base[idx_h, "E5_Control"]))
   
-  w <- c(0.35, 0.40, 0.25)
+  w <- pesos
   I_MPCS <- w[1]*indice_grafo + w[2]*I_markov + w[3]*I_juegos
   k_rec <- min(1, I_MPCS * 0.65 * 1.5)
   
@@ -474,7 +511,7 @@ procesar_region <- function(df_raw, codigo_region, nombre_region,
     sim_nudge = sim_nudge,
     dist_actual = dist_actual,
     tabla_estados = tabla_est,
-    tasas = c(t1, t2, t3, t4),
+    tasas = c(d, t1, t2, t3),
     df = df
   ))
 }
@@ -509,10 +546,10 @@ tabla_comp <- do.call(rbind, lapply(resultados, function(r) {
     Alpha = r$Alpha,
     Pct_E1_sin_dx = r$Pct_E1,
     Pct_E2_sin_adh = r$Pct_E2,
-    t1_E1E2 = round(r$tasas[1], 4),
-    t2_E2E3 = round(r$tasas[2], 4),
-    t3_E3E4 = round(r$tasas[3], 4),
-    t4_E4E5 = round(r$tasas[4], 4),
+    d_E1E2 = round(r$tasas[1], 4),
+    t1_E2E3 = round(r$tasas[2], 4),
+    t2_E3E4 = round(r$tasas[3], 4),
+    t3_E4E5 = round(r$tasas[4], 4),
     Nodo_optimo = r$Nodo_optimo,
     I_Grafo = r$I_Grafo,
     I_Markov = r$I_Markov,
@@ -523,7 +560,7 @@ tabla_comp <- do.call(rbind, lapply(resultados, function(r) {
     stringsAsFactors = FALSE
   )
 }))
-print(tabla_comp)
+ver(tabla_comp)
 write.csv(tabla_comp, "MPCS_comparative_table_south_H10.csv", row.names = FALSE, fileEncoding = "UTF-8")
 cat("\n>> Table saved: MPCS_comparative_table_south_H10.csv\n")
 
@@ -605,12 +642,18 @@ cat("\n=== GENERANDO FIGURAS Y TABLAS DE SENSIBILIDAD ===\n")
 calcular_mpcs_numerico <- function(df_raw, codigo_region, nombre_region,
                                    horizonte = 10, umbral = 0.10,
                                    tasas_forzadas = NULL,
-                                   a_AA = NULL, a_AR = NULL, a_RA = NULL, a_RR = NULL) {
+                                   a_AA = NULL, a_AR = NULL, a_RA = NULL, a_RR = NULL,
+                                   w_centr = 0.60, w_grado = 0.40,
+                                   escala_retroceso = 1,
+                                   pesos = c(0.35, 0.40, 0.25)) {
   res <- procesar_region(df_raw, codigo_region, nombre_region,
                          horizonte = horizonte, umbral = umbral,
                          tasas_forzadas = tasas_forzadas,
                          a_AA = a_AA, a_AR = a_AR, a_RA = a_RA, a_RR = a_RR,
                          generar_graficos = FALSE,
+                         w_centr = w_centr, w_grado = w_grado,
+                         escala_retroceso = escala_retroceso,
+                         pesos = pesos,
                          verbose = FALSE)
   list(
     Region = res$Region, N = res$N, Alpha = res$Alpha,
@@ -724,7 +767,7 @@ if (!is.null(resultados[[1]]$df)) {
   res_w <- estimar_tasas_transversal(df_all$Estado_Markov,
                                      orden_estados = estados_ord,
                                      pesos = df_all$PESO15_AMAS)
-  cat(sprintf("Test 2 (pooled, ponderado):      t1=%.4f  t2=%.4f  t3=%.4f  t4=%.4f\n",
+  cat(sprintf("Test 2 (pooled, ponderado):      d=%.4f  t1=%.4f  t2=%.4f  t3=%.4f\n",
               res_w$tasas[1], res_w$tasas[2], res_w$tasas[3], res_w$tasas[4]))
 }
 
@@ -738,7 +781,7 @@ if (!is.null(resultados[[1]]$df)) {
               res_dx$tasas[1], res_dx$tasas[2], res_dx$tasas[3]))
 }
 
-cat(sprintf("Calibrado (Shiny, 3 tasas):    t2=0.4800  t3=0.8900  t4=0.6200  (d=0.20)\n\n"))
+cat(sprintf("Calibrado (Shiny, 3 tasas):    t1=0.4800  t2=0.8900  t3=0.6200  (d=0.20)\n\n"))
 
 # =============================================================================
 # TABLA 7
@@ -762,7 +805,7 @@ tabla7 <- tabla_H %>%
   pivot_wider(names_from = H, values_from = I_MPCS, names_prefix = "H")
 
 cat("\n--- Tabla 7 ---\n")
-print(tabla7)
+ver(tabla7)
 write.csv(tabla7, "MPCS_table7_horizon_sensitivity.csv", row.names = FALSE)
 
 # =============================================================================
@@ -827,7 +870,7 @@ tabla8 <- do.call(rbind, tabla8_rows)
 rownames(tabla8) <- NULL
 
 cat("\n--- Tabla 8 ---\n")
-print(tabla8)
+ver(tabla8)
 write.csv(tabla8, "MPCS_table8_weight_sensitivity.csv", row.names = FALSE)
 
 df_sens <- data.frame(I_MPCS = I_MPCS_sim, Type = tipo_sim)
@@ -884,7 +927,7 @@ for (u in umbrales) {
 }
 
 cat("\n--- Tabla 9 ---\n")
-print(tabla9)
+ver(tabla9)
 write.csv(tabla9, "MPCS_table9_threshold_sensitivity.csv", row.names = FALSE)
 
 # =============================================================================
@@ -896,7 +939,7 @@ variaciones <- c("minus20" = -0.20, "minus10" = -0.10, "plus10" = 0.10, "plus20"
 
 tasas_base_reg <- do.call(rbind, lapply(resultados, function(r) r$tasas))
 rownames(tasas_base_reg) <- names(resultados)
-colnames(tasas_base_reg) <- c("t1", "t2", "t3", "t4")
+colnames(tasas_base_reg) <- c("d", "t1", "t2", "t3")
 
 tabla10 <- data.frame(
   Parameter = character(),
@@ -907,7 +950,7 @@ tabla10 <- data.frame(
   stringsAsFactors = FALSE
 )
 
-for (param_name in c("t1", "t2", "t3", "t4")) {
+for (param_name in c("d", "t1", "t2", "t3")) {
   param_idx <- which(colnames(tasas_base_reg) == param_name)
   
   for (v_name in names(variaciones)) {
@@ -950,10 +993,10 @@ for (param_name in c("t1", "t2", "t3", "t4")) {
 }
 
 cat("\n--- Tabla 10 (Markov) ---\n")
-print(tabla10)
+ver(tabla10)
 write.csv(tabla10, "MPCS_table10_markov_sensitivity.csv", row.names = FALSE)
-cat("\nNota: t1 (E1→E2) está calibrada a 0.20; t2, t3, t4 son estimadas per-región.\n")
-cat("La sensibilidad de t1 mide el efecto de perturbaciones sobre la tasa calibrada.\n") 
+cat("\nNota: d (E1→E2) está calibrada a 0.20; t1, t2, t3 son estimadas per-región.\n")
+cat("La sensibilidad de d mide el efecto de perturbaciones sobre la tasa calibrada.\n") 
 
 # =============================================================================
 # TABLA 10 (Game theory)
@@ -1028,7 +1071,7 @@ for (param_name in c("a_AA", "a_AR", "a_RA", "a_RR")) {
 }
 
 cat("\n--- Tabla 10 (Game Theory) ---\n")
-print(tabla10_gt)
+ver(tabla10_gt)
 
 tabla10_completa <- rbind(tabla10, tabla10_gt)
 write.csv(tabla10_completa, "MPCS_table10_complete_sensitivity.csv", row.names = FALSE)
@@ -1046,13 +1089,13 @@ res_pooled <- estimar_tasas_transversal(
   orden_estados = estados_ord,
   pesos         = df_all$PESO15_AMAS
 )
-tasas_pooled <- res_pooled$tasas[2:4]   # t2, t3, t4 pooled
-cat(sprintf("Tasas pooled (calculadas de los datos): t2=%.4f  t3=%.4f  t4=%.4f\n",
+tasas_pooled <- res_pooled$tasas[2:4]   # t1, t2, t3 pooled
+cat(sprintf("Tasas pooled (calculadas de los datos): t1=%.4f  t2=%.4f  t3=%.4f\n",
             tasas_pooled[1], tasas_pooled[2], tasas_pooled[3]))
 
 tabla_robustez <- data.frame(
   Region = character(), N = integer(),
-  t1_E1E2 = numeric(), t2_E2E3 = numeric(), t3_E3E4 = numeric(), t4_E4E5 = numeric(),
+  d_E1E2 = numeric(), t1_E2E3 = numeric(), t2_E3E4 = numeric(), t3_E4E5 = numeric(),
   I_MPCS_per_region = numeric(),
   I_MPCS_pooled     = numeric(),
   delta = numeric(),
@@ -1070,10 +1113,10 @@ for (reg in names(resultados)) {
   
   tabla_robustez <- rbind(tabla_robustez, data.frame(
     Region = reg, N = r$N,
-    t1_E1E2 = round(r$tasas[1], 4),
-    t2_E2E3 = round(r$tasas[2], 4),
-    t3_E3E4 = round(r$tasas[3], 4),
-    t4_E4E5 = round(r$tasas[4], 4),
+    d_E1E2 = round(r$tasas[1], 4),
+    t1_E2E3 = round(r$tasas[2], 4),
+    t2_E3E4 = round(r$tasas[3], 4),
+    t3_E4E5 = round(r$tasas[4], 4),
     I_MPCS_per_region = round(r$I_MPCS, 4),
     I_MPCS_pooled     = round(res_pool$I_MPCS, 4),
     delta = round(abs(r$I_MPCS - res_pool$I_MPCS), 4),
@@ -1081,7 +1124,7 @@ for (reg in names(resultados)) {
   ))
 }
 
-print(tabla_robustez)
+ver(tabla_robustez)
 cat(sprintf("\nDelta máximo: %.4f   Delta medio: %.4f\n",
             max(tabla_robustez$delta), mean(tabla_robustez$delta)))
 write.csv(tabla_robustez, "MPCS_supplementary_robustez_pooled.csv", row.names = FALSE)
@@ -1097,8 +1140,8 @@ cat("\n=== ROBUSTEZ: TASAS PER-REGIÓN vs. CALIBRADAS (Shiny) ===\n")
 
 # Valores calibrados disponibles en la calculadora Shiny (E2->E3, E3->E4, E4->E5).
 # E1->E2 = d = 0.20 se fija dentro de procesar_region() cuando se pasan 3 tasas.
-TASAS_CALIBRADAS <- c(t2 = 0.48, t3 = 0.89, t4 = 0.62)
-cat(sprintf("Tasas calibradas: t2=%.2f  t3=%.2f  t4=%.2f  (d = 0.20)\n",
+TASAS_CALIBRADAS <- c(t1 = 0.48, t2 = 0.89, t3 = 0.62)
+cat(sprintf("Tasas calibradas: t1=%.2f  t2=%.2f  t3=%.2f  (d = 0.20)\n",
             TASAS_CALIBRADAS[1], TASAS_CALIBRADAS[2], TASAS_CALIBRADAS[3]))
 
 tabla_calibrado <- data.frame(
@@ -1134,7 +1177,7 @@ for (reg in names(resultados)) {
   ))
 }
 
-print(tabla_calibrado)
+ver(tabla_calibrado)
 
 orden_regional_igual <- all(order(tabla_calibrado$I_MPCS_per_region, decreasing = TRUE) ==
                               order(tabla_calibrado$I_MPCS_calibrado,  decreasing = TRUE))
@@ -1151,7 +1194,7 @@ cat(">> Guardada: MPCS_supplementary_robustez_calibrado.csv\n")
 
 # =============================================================================
 # SECTION 3.6 (Tacna): ESCENARIOS EXTREMOS DE LAS TASAS MARKOV
-#   (a) d +20%   (b) las cuatro tasas (d, t2, t3, t4) +20% simultáneamente
+#   (a) d +20%   (b) las cuatro tasas (d, t1, t2, t3) +20% simultáneamente
 # Mismo tratamiento que la Tabla 10: tasa*1.2, recortada a [0,1]; la matriz P se
 # normaliza por filas dentro de procesar_region()/construir_matriz_P().
 # =============================================================================
@@ -1190,9 +1233,9 @@ for (reg in names(resultados)) {
   }
 }
 
-print(tabla_extremos)
+ver(tabla_extremos)
 cat("\nTacna (región más cercana al límite 0.75):\n")
-print(tabla_extremos[tabla_extremos$Region == "Tacna", ])
+ver(tabla_extremos[tabla_extremos$Region == "Tacna", ])
 write.csv(tabla_extremos, "MPCS_supplementary_extreme_rates.csv", row.names = FALSE)
 cat(">> Guardada: MPCS_supplementary_extreme_rates.csv\n")
 
@@ -1204,7 +1247,7 @@ cat("\n=== COEFICIENTE DE VARIACIÓN DE I_MPCS (pesos aleatorios) ===\n")
 cv_region <- sapply(sim_por_region, function(x) 100 * sd(x) / mean(x))
 tabla_cv <- data.frame(Region = names(cv_region), CV_pct = round(as.numeric(cv_region), 1),
                        stringsAsFactors = FALSE)
-print(tabla_cv)
+ver(tabla_cv)
 cat(sprintf("CV entre regiones: %.1f%% – %.1f%%\n", min(tabla_cv$CV_pct), max(tabla_cv$CV_pct)))
 write.csv(tabla_cv, "MPCS_supplementary_CV_weights.csv", row.names = FALSE)
 cat(">> Guardada: MPCS_supplementary_CV_weights.csv\n")
@@ -1263,9 +1306,175 @@ for (reg in names(resultados)) {
 }
 
 rownames(tabla_masa) <- NULL
-print(tabla_masa)
+ver(tabla_masa)
 cat(sprintf("Fracción en E1->E2 (dist0): %.1f%% – %.1f%% | acumulada (H=%d): %.1f%% – %.1f%%\n",
             min(tabla_masa$Share_E1E2_dist0), max(tabla_masa$Share_E1E2_dist0), H_masa,
             min(tabla_masa$Share_E1E2_acum_H10), max(tabla_masa$Share_E1E2_acum_H10)))
 write.csv(tabla_masa, "MPCS_supplementary_nudge_mass_E1E2.csv", row.names = FALSE)
 cat(">> Guardada: MPCS_supplementary_nudge_mass_E1E2.csv\n")
+
+# =============================================================================
+# [NUEVO] B1 — ESCENARIO d = 0.1301 (prevalencia de diagnóstico observada)
+# -----------------------------------------------------------------------------
+# El manuscrito reporta 0.1301 como prevalencia de diagnóstico en la cascada.
+# Aquí se usa como valor de d para mostrar que la conclusión no depende de la
+# estipulación d = 0.20.
+# =============================================================================
+cat("\n=== [B1] ESCENARIO d = 0.1301 ===\n")
+
+tabla_d013 <- data.frame(Region = character(), I_MPCS_d020 = numeric(),
+                         I_MPCS_d013 = numeric(), delta = numeric(),
+                         Tipo_nudge = character(), stringsAsFactors = FALSE)
+
+for (reg in names(resultados)) {
+  r   <- resultados[[reg]]
+  idx <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
+  tt  <- as.numeric(r$tasas)
+  res_d <- calcular_mpcs_numerico(df_raw, regiones_sur[[idx]]$codigo, reg,
+                                  horizonte = 10, umbral = 0.10,
+                                  tasas_forzadas = c(0.1301, tt[2], tt[3], tt[4]))
+  tabla_d013 <- rbind(tabla_d013, data.frame(
+    Region      = reg,
+    I_MPCS_d020 = round(r$I_MPCS, 4),
+    I_MPCS_d013 = round(res_d$I_MPCS, 4),
+    delta       = round(abs(r$I_MPCS - res_d$I_MPCS), 4),
+    Tipo_nudge  = res_d$Tipo_nudge,
+    stringsAsFactors = FALSE))
+}
+ver(tabla_d013)
+cat(sprintf("d = 0.1301 | delta max = %.4f | orden preservado = %s\n",
+            max(tabla_d013$delta),
+            ifelse(all(order(tabla_d013$I_MPCS_d013, decreasing = TRUE) ==
+                         order(tabla_d013$I_MPCS_d020, decreasing = TRUE)), "Yes", "No")))
+write.csv(tabla_d013, "MPCS_supplementary_d_0.1301.csv", row.names = FALSE)
+
+# =============================================================================
+# [NUEVO] B3a — SENSIBILIDAD DEL NODO AL RATIO DE CENTRALIDAD (0.60/0.40)
+# =============================================================================
+cat("\n=== [B3a] SENSIBILIDAD DEL NODO AL RATIO DE CENTRALIDAD ===\n")
+
+vars_grafo_b <- c("Dx_HTA","Dx_DM","Adh_farma","HTA_medida","IMC",
+                  "Obesidad_abd","Acceso_salud","Fuma","Alcohol",
+                  "Dieta_sana","Depresion_bin","Educ_alta","Tiene_seguro")
+
+nodo_con_ratio <- function(df, variables, umbral, wc, wg) {
+  mat_cor <- df %>% select(all_of(variables)) %>%
+    cor(use = "pairwise.complete.obs", method = "spearman")
+  ar <- which(abs(mat_cor) > umbral & mat_cor != 1, arr.ind = TRUE) %>% as.data.frame()
+  if (nrow(ar) == 0) return(NA_character_)
+  ar <- ar %>% mutate(desde = rownames(mat_cor)[row],
+                      hasta = colnames(mat_cor)[col]) %>%
+    filter(row < col) %>% select(desde, hasta)
+  g  <- graph_from_data_frame(ar, directed = FALSE)
+  gm <- max(degree(g))
+  cb <- betweenness(g, normalized = FALSE)
+  dn <- (vcount(g) - 1) * (vcount(g) - 2) / 2
+  cbn <- if (dn > 0) cb / dn else 0
+  imp <- wc * cbn + wg * (degree(g) / gm)
+  ord <- names(sort(imp, decreasing = TRUE))
+  list(nodo = ord[1],
+       top3 = paste(ord[seq_len(min(3, length(ord)))], collapse = ";"))
+}
+
+ratios <- list(c(0.60, 0.40), c(0.50, 0.50), c(0.70, 0.30), c(0.80, 0.20))
+tabla_ratio <- data.frame()
+
+for (reg in names(resultados)) {
+  df_r <- resultados[[reg]]$df
+  if (is.null(df_r)) next
+  nodo_base <- NA_character_
+  top3_base <- NA_character_
+  for (rr in ratios) {
+    out <- nodo_con_ratio(df_r, vars_grafo_b, 0.10, rr[1], rr[2])
+    if (is.na(nodo_base)) {
+      nodo_base <- out$nodo
+      top3_base <- out$top3
+    }
+    tabla_ratio <- rbind(tabla_ratio, data.frame(
+      Region   = reg,
+      w_centr  = rr[1],
+      w_grado  = rr[2],
+      Nodo     = out$nodo,
+      Top3     = out$top3,
+      Nodo_preserved_vs_default = ifelse(out$nodo == nodo_base, "Yes", "No"),
+      Top3_preserved_vs_default = ifelse(
+        paste(sort(strsplit(out$top3, ";")[[1]]), collapse = ";") ==
+        paste(sort(strsplit(top3_base, ";")[[1]]), collapse = ";"), "Yes", "No"),
+      stringsAsFactors = FALSE))
+  }
+}
+ver(tabla_ratio)
+alt <- tabla_ratio[tabla_ratio$w_centr != 0.60, , drop = FALSE]
+reg_nodo <- unique(alt$Region[alt$Nodo_preserved_vs_default == "No"])
+reg_top3 <- unique(alt$Region[alt$Top3_preserved_vs_default == "No"])
+cat(sprintf("Nodo de primer lugar cambia en %d de 6 regiones: %s\n",
+            length(reg_nodo), ifelse(length(reg_nodo) == 0, "-", paste(reg_nodo, collapse = ", "))))
+cat(sprintf("Conjunto de tres nodos cambia en %d de 6 regiones: %s\n",
+            length(reg_top3), ifelse(length(reg_top3) == 0, "-", paste(reg_top3, collapse = ", "))))
+cat(sprintf("Comparaciones con nodo distinto al default: %d de %d\n",
+            sum(alt$Nodo_preserved_vs_default == "No"), nrow(alt)))
+write.csv(tabla_ratio, "MPCS_supplementary_centrality_ratio.csv", row.names = FALSE)
+
+# =============================================================================
+# [NUEVO] B3b — SENSIBILIDAD A LOS FLUJOS DE RETROCESO FIJOS
+# =============================================================================
+cat("\n=== [B3b] SENSIBILIDAD A LOS FLUJOS DE RETROCESO ===\n")
+
+tabla_retro <- data.frame(escala = numeric(), mean_abs_delta = numeric(),
+                          max_abs_delta = numeric(),
+                          Ranking_preserved = character(),
+                          Nudge_type_preserved = character(),
+                          stringsAsFactors = FALSE)
+
+for (s in c(0.5, 2.0)) {
+  vals <- sapply(names(resultados), function(reg) {
+    idx <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
+    calcular_mpcs_numerico(df_raw, regiones_sur[[idx]]$codigo, reg,
+                           horizonte = 10, umbral = 0.10,
+                           escala_retroceso = s)$I_MPCS
+  })
+  base <- sapply(names(resultados), function(reg) resultados[[reg]]$I_MPCS)
+  tipos_s <- case_when(vals < 0.25 ~ "Informational", vals < 0.50 ~ "Structural",
+                       vals < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+  tipos_b <- sapply(names(resultados), function(reg) resultados[[reg]]$Tipo_nudge)
+  tabla_retro <- rbind(tabla_retro, data.frame(
+    escala = s,
+    mean_abs_delta = round(mean(abs(vals - base)), 4),
+    max_abs_delta  = round(max(abs(vals - base)), 4),
+    Ranking_preserved = ifelse(all(order(vals, decreasing = TRUE) ==
+                                     order(base, decreasing = TRUE)), "Yes", "No"),
+    Nudge_type_preserved = ifelse(all(tipos_s == tipos_b), "Yes", "No"),
+    stringsAsFactors = FALSE))
+}
+ver(tabla_retro)
+write.csv(tabla_retro, "MPCS_supplementary_backward_flows.csv", row.names = FALSE)
+
+# =============================================================================
+# [NUEVO] B5 — INVARIANCIA A w3 = 0 (módulo de juegos excluido)
+# =============================================================================
+cat("\n=== [B5] INVARIANCIA CON w3 = 0 ===\n")
+
+pesos_w3_0 <- c(0.35 / 0.75, 0.40 / 0.75, 0)   # renormalizado a suma 1
+vals_w3 <- sapply(names(resultados), function(reg) {
+  idx <- which(sapply(regiones_sur, `[[`, "nombre") == reg)
+  calcular_mpcs_numerico(df_raw, regiones_sur[[idx]]$codigo, reg,
+                         horizonte = 10, umbral = 0.10,
+                         pesos = pesos_w3_0)$I_MPCS
+})
+base_w3 <- sapply(names(resultados), function(reg) resultados[[reg]]$I_MPCS)
+tipos_w3 <- case_when(vals_w3 < 0.25 ~ "Informational", vals_w3 < 0.50 ~ "Structural",
+                      vals_w3 < 0.75 ~ "Normative", TRUE ~ "Systemic multi-nudge")
+tipos_b  <- sapply(names(resultados), function(reg) resultados[[reg]]$Tipo_nudge)
+tabla_w3 <- data.frame(Region = names(resultados),
+                       I_MPCS_default = round(base_w3, 4),
+                       I_MPCS_w3_0    = round(vals_w3, 4),
+                       Tipo_w3_0      = tipos_w3,
+                       stringsAsFactors = FALSE)
+ver(tabla_w3)
+cat(sprintf("w3 = 0 | orden preservado = %s | clasificación preservada = %s\n",
+            ifelse(all(order(vals_w3, decreasing = TRUE) ==
+                         order(base_w3, decreasing = TRUE)), "Yes", "No"),
+            ifelse(all(tipos_w3 == tipos_b), "Yes", "No")))
+write.csv(tabla_w3, "MPCS_supplementary_w3_zero.csv", row.names = FALSE)
+
+cat("\n✅ BLOQUES DE SENSIBILIDAD ADICIONALES COMPLETADOS\n")
